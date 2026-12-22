@@ -1,0 +1,515 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  AWS WAF IP-source posture: how much traffic from proxies, VPNs, hosting networks and known-bad IPs reaches
+  your web ACLs and how much of it gets through. Built on the AWS WAF label metrics (AWS/WAFV2), so it needs
+  no logging and shows history right away. Optional: live coverage table of each web ACL's protections,
+  WAF-log drill-down dashboard, first-seen alert. Requires CAPABILITY_IAM when the coverage table or alert is on.
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Which web ACLs }
+        Parameters: [Scope, WebAclMetricNames]
+      - Label: { default: Dashboards }
+        Parameters: [DashboardName, IncludeConfigCoverage, WafLogGroupNames]
+      - Label: { default: First-seen alert (optional) }
+        Parameters: [EnableFirstSeenAlert, AlertEmail, CheckEveryMinutes]
+    ParameterLabels:
+      Scope: { default: Web ACL scope }
+      WebAclMetricNames: { default: Web ACL metric names (empty = all) }
+      DashboardName: { default: Dashboard name }
+      IncludeConfigCoverage: { default: Show live coverage table }
+      WafLogGroupNames: { default: WAF log groups for the drill-down (optional) }
+      EnableFirstSeenAlert: { default: Enable first-seen alert }
+      AlertEmail: { default: Alert email (optional) }
+      CheckEveryMinutes: { default: Alert check interval (minutes) }
+Parameters:
+  Scope:
+    Type: String
+    Default: CLOUDFRONT
+    AllowedValues: [CLOUDFRONT, REGIONAL]
+    Description: >
+      CLOUDFRONT for web ACLs on CloudFront distributions (their metrics and logs are in us-east-1; the stack
+      can run in any Region). REGIONAL for web ACLs on ALB, API Gateway, AppSync, Cognito, App Runner or
+      Verified Access: deploy the stack in the web ACLs' Region.
+  WebAclMetricNames:
+    Type: CommaDelimitedList
+    Default: ""
+    AllowedPattern: "^[A-Za-z0-9_#:./-]{0,255}$"
+    Description: >
+      Leave empty to cover every web ACL of this scope in this Region, including ones added later. Or list
+      web ACL CloudWatch metric names, comma separated, no spaces. The metric name is often the web ACL name;
+      check with: aws wafv2 get-web-acl ... --query WebACL.VisibilityConfig.MetricName
+  DashboardName:
+    Type: String
+    Default: WAF-IP-Source-Posture
+    AllowedPattern: "^[A-Za-z0-9_-]{1,250}$"
+    Description: >
+      Name of the metrics dashboard (unique in the account; dashboards are not per Region). The log
+      drill-down dashboard gets the suffix -Logs.
+  IncludeConfigCoverage:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Adds a table that reads each web ACL's configuration when the dashboard loads (IP reputation, anonymous
+      IP and Bot Control rule groups, Count mode, rules acting on IP-source labels, logging). Creates a small
+      read-only Lambda function; dashboard viewers need lambda:InvokeFunction on it.
+  WafLogGroupNames:
+    Type: CommaDelimitedList
+    Default: ""
+    AllowedPattern: "^(aws-waf-logs-[A-Za-z0-9_./#-]{1,499})?$"
+    Description: >
+      Optional. CloudWatch Logs log groups that receive these web ACLs' logs (JSON format), comma separated,
+      no spaces. Adds a second dashboard with Logs Insights drill-downs (hosts, paths, IPs, providers). Its
+      widgets are billed per GB scanned each time it loads. Leave empty to skip.
+  EnableFirstSeenAlert:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Notify through SNS the first time a new IP category, proxy/VPN provider or Bot Control cloud provider
+      label shows up. Creates a Lambda function, a DynamoDB table and an SNS topic.
+  AlertEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: >
+      Optional email subscriber for the alert (confirm the subscription email). Leave empty to subscribe
+      other endpoints (chat, SMS, Lambda) to the topic in the FirstSeenTopicArn output yourself.
+  CheckEveryMinutes:
+    Type: Number
+    Default: 60
+    MinValue: 5
+    MaxValue: 180
+    Description: How often the alert checks the label metrics. Each check looks at the last 3 hours.
+Conditions:
+  IsRegional: !Equals [!Ref Scope, REGIONAL]
+  FilterAcls: !Not [!Equals [!Join ["", !Ref WebAclMetricNames], ""]]
+  HasLogs: !Not [!Equals [!Join ["", !Ref WafLogGroupNames], ""]]
+  UseCoverage: !Equals [!Ref IncludeConfigCoverage, "true"]
+  AlertEnabled: !Equals [!Ref EnableFirstSeenAlert, "true"]
+  AlertEmailSet: !And [!Condition AlertEnabled, !Not [!Equals [!Ref AlertEmail, ""]]]
+Resources:
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Ref DashboardName
+      DashboardBody: !Sub
+        - |
+          {"start": "-P14D", "periodOverride": "inherit", "widgets": [
+          {"type":"text","width":24,"height":3,"properties":{"markdown":"# AWS WAF: traffic from proxies, VPNs, hosting networks and known-bad IPs\nHow much traffic carries each IP-source label and how much of it **reached your origin**. Source: AWS WAF label metrics (`AWS/WAFV2`) for ${ScopeText} in ${MR}${AclText}. No logging needed; history goes back as far as the metrics (up to 15 months). Default range 14 days; set a longer range in the time picker. ${LogsLink}"}},
+          ${CoverageWidget}
+          {"type":"metric","width":24,"height":3,"properties":{"title":"Share allowed (reached origin), % of labeled requests, selected range","region":"${MR}","view":"singleValue","stat":"Sum","period":86400,"metrics":[[{"expression":"SEARCH('${L} ${NC} LabelName=\"residential_proxy\" ${MA}', 'Sum')","id":"a0","visible":false}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"residential_proxy\" ${MX}', 'Sum')","id":"t0","visible":false}],[{"expression":"100*SUM(a0)/SUM(t0)","id":"p0","label":"Residential proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"datacenter_proxy\" ${MA}', 'Sum')","id":"a1","visible":false}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"datacenter_proxy\" ${MX}', 'Sum')","id":"t1","visible":false}],[{"expression":"100*SUM(a1)/SUM(t1)","id":"p1","label":"Datacenter proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"mobile_proxy\" ${MA}', 'Sum')","id":"a2","visible":false}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"mobile_proxy\" ${MX}', 'Sum')","id":"t2","visible":false}],[{"expression":"100*SUM(a2)/SUM(t2)","id":"p2","label":"Mobile proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"vpn\" ${MA}', 'Sum')","id":"a3","visible":false}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"vpn\" ${MX}', 'Sum')","id":"t3","visible":false}],[{"expression":"100*SUM(a3)/SUM(t3)","id":"p3","label":"VPN"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"darknet\" ${MA}', 'Sum')","id":"a4","visible":false}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"darknet\" ${MX}', 'Sum')","id":"t4","visible":false}],[{"expression":"100*SUM(a4)/SUM(t4)","id":"p4","label":"Darknet (Tor etc.)"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"proxy\" ${MA}', 'Sum')","id":"a5","visible":false}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"proxy\" ${MX}', 'Sum')","id":"t5","visible":false}],[{"expression":"100*SUM(a5)/SUM(t5)","id":"p5","label":"Any proxy (broad)"}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedIPReputationList\" ${MA}', 'Sum')","id":"a6","visible":false}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedIPReputationList\" ${MX}', 'Sum')","id":"t6","visible":false}],[{"expression":"100*SUM(a6)/SUM(t6)","id":"p6","label":"IP reputation"}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedReconnaissanceList\" ${MA}', 'Sum')","id":"a7","visible":false}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedReconnaissanceList\" ${MX}', 'Sum')","id":"t7","visible":false}],[{"expression":"100*SUM(a7)/SUM(t7)","id":"p7","label":"Reconnaissance"}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedIPDDoSList\" ${MA}', 'Sum')","id":"a8","visible":false}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedIPDDoSList\" ${MX}', 'Sum')","id":"t8","visible":false}],[{"expression":"100*SUM(a8)/SUM(t8)","id":"p8","label":"DDoS list"}],[{"expression":"SEARCH('${L} ${NA} LabelName=\"AnonymousIPList\" ${MA}', 'Sum')","id":"a9","visible":false}],[{"expression":"SEARCH('${L} ${NA} LabelName=\"AnonymousIPList\" ${MX}', 'Sum')","id":"t9","visible":false}],[{"expression":"100*SUM(a9)/SUM(t9)","id":"p9","label":"Anonymous IP"}],[{"expression":"SEARCH('${L} ${NA} LabelName=\"HostingProviderIPList\" ${MA}', 'Sum')","id":"a10","visible":false}],[{"expression":"SEARCH('${L} ${NA} LabelName=\"HostingProviderIPList\" ${MX}', 'Sum')","id":"t10","visible":false}],[{"expression":"100*SUM(a10)/SUM(t10)","id":"p10","label":"Hosting provider"}]],"setPeriodToTimeRange":true,"sparkline":false}},
+          {"type":"metric","width":24,"height":3,"properties":{"title":"Labeled requests, all actions, selected range","region":"${MR}","view":"singleValue","stat":"Sum","period":86400,"metrics":[[{"expression":"SEARCH('${L} ${NC} LabelName=\"residential_proxy\" ${MX}', 'Sum')","id":"t0","visible":false}],[{"expression":"SUM(t0)","id":"n0","label":"Residential proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"datacenter_proxy\" ${MX}', 'Sum')","id":"t1","visible":false}],[{"expression":"SUM(t1)","id":"n1","label":"Datacenter proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"mobile_proxy\" ${MX}', 'Sum')","id":"t2","visible":false}],[{"expression":"SUM(t2)","id":"n2","label":"Mobile proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"vpn\" ${MX}', 'Sum')","id":"t3","visible":false}],[{"expression":"SUM(t3)","id":"n3","label":"VPN"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"darknet\" ${MX}', 'Sum')","id":"t4","visible":false}],[{"expression":"SUM(t4)","id":"n4","label":"Darknet (Tor etc.)"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"proxy\" ${MX}', 'Sum')","id":"t5","visible":false}],[{"expression":"SUM(t5)","id":"n5","label":"Any proxy (broad)"}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedIPReputationList\" ${MX}', 'Sum')","id":"t6","visible":false}],[{"expression":"SUM(t6)","id":"n6","label":"IP reputation"}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedReconnaissanceList\" ${MX}', 'Sum')","id":"t7","visible":false}],[{"expression":"SUM(t7)","id":"n7","label":"Reconnaissance"}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedIPDDoSList\" ${MX}', 'Sum')","id":"t8","visible":false}],[{"expression":"SUM(t8)","id":"n8","label":"DDoS list"}],[{"expression":"SEARCH('${L} ${NA} LabelName=\"AnonymousIPList\" ${MX}', 'Sum')","id":"t9","visible":false}],[{"expression":"SUM(t9)","id":"n9","label":"Anonymous IP"}],[{"expression":"SEARCH('${L} ${NA} LabelName=\"HostingProviderIPList\" ${MX}', 'Sum')","id":"t10","visible":false}],[{"expression":"SUM(t10)","id":"n10","label":"Hosting provider"}]],"setPeriodToTimeRange":true,"sparkline":false}},
+          {"type":"metric","width":12,"height":6,"properties":{"title":"IP category labels: share of all requests (% per day)","region":"${MR}","view":"timeSeries","stat":"Sum","period":86400,"metrics":[[{"expression":"SEARCH('${T} ${MX}', 'Sum')","id":"r","visible":false}],[{"expression":"SUM(r)","id":"total","visible":false}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"residential_proxy\" ${MX}', 'Sum')","id":"t0","visible":false}],[{"expression":"100*SUM(t0)/total","id":"p0","label":"Residential proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"datacenter_proxy\" ${MX}', 'Sum')","id":"t1","visible":false}],[{"expression":"100*SUM(t1)/total","id":"p1","label":"Datacenter proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"mobile_proxy\" ${MX}', 'Sum')","id":"t2","visible":false}],[{"expression":"100*SUM(t2)/total","id":"p2","label":"Mobile proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"vpn\" ${MX}', 'Sum')","id":"t3","visible":false}],[{"expression":"100*SUM(t3)/total","id":"p3","label":"VPN"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"darknet\" ${MX}', 'Sum')","id":"t4","visible":false}],[{"expression":"100*SUM(t4)/total","id":"p4","label":"Darknet (Tor etc.)"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"proxy\" ${MX}', 'Sum')","id":"t5","visible":false}],[{"expression":"100*SUM(t5)/total","id":"p5","label":"Any proxy (broad)"}]],"stacked":false,"yAxis":{"left":{"min":0,"label":"%","showUnits":false}}}},
+          {"type":"metric","width":12,"height":6,"properties":{"title":"AWS IP lists: share of all requests (% per day)","region":"${MR}","view":"timeSeries","stat":"Sum","period":86400,"metrics":[[{"expression":"SEARCH('${T} ${MX}', 'Sum')","id":"r","visible":false}],[{"expression":"SUM(r)","id":"total","visible":false}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedIPReputationList\" ${MX}', 'Sum')","id":"t0","visible":false}],[{"expression":"100*SUM(t0)/total","id":"p0","label":"IP reputation"}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedReconnaissanceList\" ${MX}', 'Sum')","id":"t1","visible":false}],[{"expression":"100*SUM(t1)/total","id":"p1","label":"Reconnaissance"}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedIPDDoSList\" ${MX}', 'Sum')","id":"t2","visible":false}],[{"expression":"100*SUM(t2)/total","id":"p2","label":"DDoS list"}],[{"expression":"SEARCH('${L} ${NA} LabelName=\"AnonymousIPList\" ${MX}', 'Sum')","id":"t3","visible":false}],[{"expression":"100*SUM(t3)/total","id":"p3","label":"Anonymous IP"}],[{"expression":"SEARCH('${L} ${NA} LabelName=\"HostingProviderIPList\" ${MX}', 'Sum')","id":"t4","visible":false}],[{"expression":"100*SUM(t4)/total","id":"p4","label":"Hosting provider"}]],"stacked":false,"yAxis":{"left":{"min":0,"label":"%","showUnits":false}}}},
+          {"type":"metric","width":12,"height":6,"properties":{"title":"IP category labels: allowed requests per day","region":"${MR}","view":"timeSeries","stat":"Sum","period":86400,"metrics":[[{"expression":"SEARCH('${L} ${NC} LabelName=\"residential_proxy\" ${MA}', 'Sum')","id":"a0","visible":false}],[{"expression":"SUM(a0)","id":"s0","label":"Residential proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"datacenter_proxy\" ${MA}', 'Sum')","id":"a1","visible":false}],[{"expression":"SUM(a1)","id":"s1","label":"Datacenter proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"mobile_proxy\" ${MA}', 'Sum')","id":"a2","visible":false}],[{"expression":"SUM(a2)","id":"s2","label":"Mobile proxy"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"vpn\" ${MA}', 'Sum')","id":"a3","visible":false}],[{"expression":"SUM(a3)","id":"s3","label":"VPN"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"darknet\" ${MA}', 'Sum')","id":"a4","visible":false}],[{"expression":"SUM(a4)","id":"s4","label":"Darknet (Tor etc.)"}],[{"expression":"SEARCH('${L} ${NC} LabelName=\"proxy\" ${MA}', 'Sum')","id":"a5","visible":false}],[{"expression":"SUM(a5)","id":"s5","label":"Any proxy (broad)"}]],"stacked":false,"yAxis":{"left":{"min":0,"showUnits":false}}}},
+          {"type":"metric","width":12,"height":6,"properties":{"title":"AWS IP lists: allowed requests per day","region":"${MR}","view":"timeSeries","stat":"Sum","period":86400,"metrics":[[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedIPReputationList\" ${MA}', 'Sum')","id":"a0","visible":false}],[{"expression":"SUM(a0)","id":"s0","label":"IP reputation"}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedReconnaissanceList\" ${MA}', 'Sum')","id":"a1","visible":false}],[{"expression":"SUM(a1)","id":"s1","label":"Reconnaissance"}],[{"expression":"SEARCH('${L} ${NI} LabelName=\"AWSManagedIPDDoSList\" ${MA}', 'Sum')","id":"a2","visible":false}],[{"expression":"SUM(a2)","id":"s2","label":"DDoS list"}],[{"expression":"SEARCH('${L} ${NA} LabelName=\"AnonymousIPList\" ${MA}', 'Sum')","id":"a3","visible":false}],[{"expression":"SUM(a3)","id":"s3","label":"Anonymous IP"}],[{"expression":"SEARCH('${L} ${NA} LabelName=\"HostingProviderIPList\" ${MA}', 'Sum')","id":"a4","visible":false}],[{"expression":"SUM(a4)","id":"s4","label":"Hosting provider"}]],"stacked":false,"yAxis":{"left":{"min":0,"showUnits":false}}}},
+          {"type":"metric","width":12,"height":9,"properties":{"title":"Allowed (reached origin) by web ACL and label, incl. proxy/VPN providers","region":"${MR}","view":"table","stat":"Sum","period":86400,"metrics":[[{"expression":"SEARCH('${L} LabelNamespace=(\"awswaf:clientip:network:category\" OR \"awswaf:clientip:network:provider\" OR \"awswaf:managed:aws:amazon-ip-list\" OR \"awswaf:managed:aws:anonymous-ip-list\") ${MA}', 'Sum')","id":"q","label":"${!PROP('Dim.WebACL')} / ${!PROP('Dim.LabelName')}"}]],"setPeriodToTimeRange":true,"table":{"summaryColumns":["SUM"],"showTimeSeriesData":false}}},
+          {"type":"metric","width":12,"height":9,"properties":{"title":"Stopped (blocked, challenged, CAPTCHA) by web ACL and label","region":"${MR}","view":"table","stat":"Sum","period":86400,"metrics":[[{"expression":"SEARCH('${L} LabelNamespace=(\"awswaf:clientip:network:category\" OR \"awswaf:clientip:network:provider\" OR \"awswaf:managed:aws:amazon-ip-list\" OR \"awswaf:managed:aws:anonymous-ip-list\") MetricName=(\"BlockedRequests\" OR \"ChallengeRequests\" OR \"CaptchaRequests\")', 'Sum')","id":"q","label":"${!PROP('Dim.WebACL')} / ${!PROP('Dim.LabelName')} / ${!PROP('MetricName')}"}]],"setPeriodToTimeRange":true,"table":{"summaryColumns":["SUM"],"showTimeSeriesData":false}}},
+          {"type":"metric","width":12,"height":8,"properties":{"title":"Cloud networks seen by Bot Control, by web ACL and action","region":"${MR}","view":"table","stat":"Sum","period":86400,"metrics":[[{"expression":"SEARCH('${L} LabelNamespace=\"awswaf:managed:aws:bot-control:signal:cloud_service_provider\" ${MX}', 'Sum')","id":"q","label":"${!PROP('Dim.WebACL')} / ${!PROP('Dim.LabelName')} / ${!PROP('MetricName')}"}]],"setPeriodToTimeRange":true,"table":{"summaryColumns":["SUM"],"showTimeSeriesData":false}}},
+          {"type":"text","width":12,"height":8,"properties":{"markdown":"## Reading it\n- **Share allowed** is the posture number: of the requests that carried a label, how many reached your origin. Blocked, challenged and CAPTCHA count as stopped.\n- **IP reputation or Reconnaissance allowed above 0%**: these rules block by default, so the rule group is in Count or the rule is overridden. **DDoS list** is Count by default: 100% allowed is normal unless you override it.\n- **Residential or datacenter proxy, VPN, darknet allowed**: normal for content sites, risky on login, sign-up, checkout and APIs. Act on the labels with a rule (label match + path scope-down, action Challenge or CAPTCHA) or use ATP/ACFP for login and sign-up.\n- **Hosting provider allowed**: real users rarely come from hosting networks. Consider Challenge on browser paths; allow known partners first. This list excludes AWS IP addresses; the Bot Control cloud networks table covers AWS.\n- **0 or No data** can mean no such traffic, or that the rule group that adds the label is not in the web ACL. Check the coverage table.\n- Volumes describe the client IP, not intent. Compare against total traffic before acting."}}
+          ]}
+        # L: label metrics, T: web ACL totals. Exact-match filters on Region and web ACL metric names.
+        - L: !If
+            - IsRegional
+            - !Sub
+              - '{AWS/WAFV2,LabelName,LabelNamespace,Region,WebACL} Region=\"${AWS::Region}\"${F}'
+              - F: !If [FilterAcls, !Sub [' WebACL=(\"${X}\")', { X: !Join ['\" OR \"', !Ref WebAclMetricNames] }], ""]
+            - !Sub
+              - '{AWS/WAFV2,LabelName,LabelNamespace,WebACL}${F}'
+              - F: !If [FilterAcls, !Sub [' WebACL=(\"${X}\")', { X: !Join ['\" OR \"', !Ref WebAclMetricNames] }], ""]
+          T: !If
+            - IsRegional
+            - !Sub
+              - '{AWS/WAFV2,Region,Rule,WebACL} Region=\"${AWS::Region}\" Rule=\"ALL\"${F}'
+              - F: !If [FilterAcls, !Sub [' WebACL=(\"${X}\")', { X: !Join ['\" OR \"', !Ref WebAclMetricNames] }], ""]
+            - !Sub
+              - '{AWS/WAFV2,Rule,WebACL} Rule=\"ALL\"${F}'
+              - F: !If [FilterAcls, !Sub [' WebACL=(\"${X}\")', { X: !Join ['\" OR \"', !Ref WebAclMetricNames] }], ""]
+          NC: 'LabelNamespace=\"awswaf:clientip:network:category\"'
+          NI: 'LabelNamespace=\"awswaf:managed:aws:amazon-ip-list\"'
+          NA: 'LabelNamespace=\"awswaf:managed:aws:anonymous-ip-list\"'
+          MA: 'MetricName=\"AllowedRequests\"'
+          MX: 'MetricName=(\"AllowedRequests\" OR \"BlockedRequests\" OR \"ChallengeRequests\" OR \"CaptchaRequests\")'
+          MR: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+          ScopeText: !If [IsRegional, regional web ACLs, CloudFront web ACLs]
+          AclText: !If [FilterAcls, !Sub [" (${X})", { X: !Join [", ", !Ref WebAclMetricNames] }], " (all web ACLs)"]
+          LogsLink: !If
+            - HasLogs
+            - !Sub
+              - "[Open the WAF log drill-down](https://${M}.console.aws.amazon.com/cloudwatch/home?region=${M}#dashboards/dashboard/${DashboardName}-Logs) to see what allowed requests reached."
+              - M: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+            - Add WAF log groups to the stack (WafLogGroupNames) for a drill-down on what allowed requests reached.
+          CoverageWidget: !If
+            - UseCoverage
+            - !Sub '{"type": "custom", "width": 24, "height": 8, "properties": {"title": "Coverage: IP-source protections per web ACL (live configuration)", "endpoint": "${CoverageFunction.Arn}", "updateOn": {"refresh": true, "resize": false, "timeRange": false}}},'
+            - ""
+  LogsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Condition: HasLogs
+    Properties:
+      DashboardName: !Sub "${DashboardName}-Logs"
+      DashboardBody: !Sub
+        - |
+          {"start": "-P7D", "periodOverride": "inherit", "widgets": [
+          {"type":"text","width":24,"height":3,"properties":{"markdown":"# AWS WAF IP-source drill-down (WAF logs)\n**IP-source labeled** = any IP category or proxy/VPN provider label, or an AWS IP reputation or anonymous IP list label. Each widget runs a CloudWatch Logs Insights query over the selected range when the dashboard opens or refreshes, billed per GB scanned: keep the range short on busy web ACLs. Default range 7 days. [Back to the metrics dashboard](https://${MR}.console.aws.amazon.com/cloudwatch/home?region=${MR}#dashboards/dashboard/${DashboardName})"}},
+          {"type":"log","width":24,"height":8,"properties":{"title":"Allowed IP-source labeled requests: what they reached (host and path)","region":"${MR}","view":"table","query":"${SRC} | filter @message like /\"name\":\"awswaf:(clientip:network:(category|provider)|managed:aws:(amazon-ip-list|anonymous-ip-list)):/ | filter action = 'ALLOW' | parse @message /\"name\":\"(?i:host)\",\"value\":\"(?<host>[^\"]+)\"/ | stats count(*) as requests, count_distinct(httpRequest.clientIp) as clientIps by host, httpRequest.uri | sort requests desc | limit 50"}},
+          {"type":"log","width":12,"height":7,"properties":{"title":"Which rule decided (Default_Action = no rule matched)","region":"${MR}","view":"table","query":"${SRC} | filter @message like /\"name\":\"awswaf:(clientip:network:(category|provider)|managed:aws:(amazon-ip-list|anonymous-ip-list)):/ | parse webaclId /webacl\\/(?<webAcl>[^\\/]+)\\// | stats count(*) as requests, count_distinct(httpRequest.clientIp) as clientIps by webAcl, action, terminatingRuleId | sort requests desc | limit 50"}},
+          {"type":"log","width":12,"height":7,"properties":{"title":"Proxy/VPN providers: requests, client IPs, % allowed","region":"${MR}","view":"table","query":"${SRC} | filter @message like '\"name\":\"awswaf:clientip:network:provider:' | parse @message /\"name\":\"awswaf:clientip:network:provider:(?<provider>[^\"]+)\"/ | stats count(*) as requests, count_distinct(httpRequest.clientIp) as clientIps, sum(strcontains(action, 'ALLOW')) * 100 / count(*) as allowedPct by provider | sort requests desc | limit 50"}},
+          {"type":"log","width":12,"height":8,"properties":{"title":"Top client IPs among allowed IP-source labeled requests","region":"${MR}","view":"table","query":"${SRC} | filter @message like /\"name\":\"awswaf:(clientip:network:(category|provider)|managed:aws:(amazon-ip-list|anonymous-ip-list)):/ | filter action = 'ALLOW' | stats count(*) as requests, count_distinct(httpRequest.uri) as paths, latest(httpRequest.uri) as lastPath, latest(httpRequest.country) as country, latest(clientAsn) as asn by httpRequest.clientIp | sort requests desc | limit 25"}},
+          {"type":"log","width":12,"height":8,"properties":{"title":"Countries and ASNs of allowed IP-source labeled requests","region":"${MR}","view":"table","query":"${SRC} | filter @message like /\"name\":\"awswaf:(clientip:network:(category|provider)|managed:aws:(amazon-ip-list|anonymous-ip-list)):/ | filter action = 'ALLOW' | stats count(*) as requests, count_distinct(httpRequest.clientIp) as clientIps by httpRequest.country, clientAsn | sort requests desc | limit 25"}}
+          ]}
+        - SRC: !Sub ["SOURCE '${X}'", { X: !Join ["' | SOURCE '", !Ref WafLogGroupNames] }]
+          MR: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+  # ---- Coverage table (custom widget, read-only) ----
+  CoverageLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: UseCoverage
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-coverage"
+      RetentionInDays: 30
+  CoverageRole:
+    Type: AWS::IAM::Role
+    Condition: UseCoverage
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-web-acls
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: wafv2:ListWebACLs
+                Resource: "*"
+              - Effect: Allow
+                Action: [wafv2:GetWebACL, wafv2:GetLoggingConfiguration]
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:wafv2:${M}:${AWS::AccountId}:${S}/webacl/*/*"
+                  - S: !If [IsRegional, regional, global]
+                    M: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${CoverageLogGroup.Arn}:*"
+  CoverageFunction:
+    Type: AWS::Lambda::Function
+    Condition: UseCoverage
+    Properties:
+      Description: CloudWatch custom widget - IP-source protection coverage of AWS WAF web ACLs (read-only)
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt CoverageRole.Arn
+      LoggingConfig: { LogGroup: !Ref CoverageLogGroup }
+      Environment:
+        Variables:
+          SCOPE: !Ref Scope
+          ACLS: !Join [",", !Ref WebAclMetricNames]
+      Code:
+        ZipFile: |
+          """CloudWatch custom widget: read-only IP-source protection coverage of each web ACL."""
+          import html, os
+          import boto3
+
+          SCOPE = os.environ["SCOPE"]
+          ACLS = [a for a in os.environ.get("ACLS", "").split(",") if a]
+          W = boto3.client("wafv2", region_name="us-east-1" if SCOPE == "CLOUDFRONT" else None)
+          GROUPS = [("AWSManagedRulesAmazonIpReputationList", "IP reputation list"),
+                    ("AWSManagedRulesAnonymousIpList", "Anonymous IP list"),
+                    ("AWSManagedRulesBotControlRuleSet", "Bot Control")]
+          PREFIXES = ("awswaf:clientip:network:", "awswaf:managed:aws:amazon-ip-list:",
+                      "awswaf:managed:aws:anonymous-ip-list:",
+                      "awswaf:managed:aws:bot-control:signal:cloud_service_provider")
+          E = html.escape
+
+
+          def walk(st, out, neg=False):
+              """Collect (kind, value, negated) for label matches and managed rule groups in a statement tree."""
+              for k, v in (st or {}).items():
+                  if k == "LabelMatchStatement":
+                      out.append(("label", v.get("Key", ""), neg))
+                  elif k == "NotStatement":
+                      walk(v.get("Statement"), out, not neg)
+                  elif k in ("AndStatement", "OrStatement"):
+                      for s in v.get("Statements", []):
+                          walk(s, out, neg)
+                  elif k == "RateBasedStatement":
+                      walk(v.get("ScopeDownStatement"), out, neg)
+                  elif k == "ManagedRuleGroupStatement":
+                      out.append(("group", v, neg))
+
+
+          def rule_action(r):
+              if r.get("Action"):
+                  return next(iter(r["Action"]))
+              return "Count" if "Count" in r.get("OverrideAction", {}) else "rule actions"
+
+
+          def group_cell(found):
+              if not found:
+                  return '<span style="color:#d13212">not in web ACL</span>'
+              parts = []
+              for r, g in found:
+                  if "Count" in r.get("OverrideAction", {}):
+                      s = '<span style="color:#d13212">Count only (labels, no action)</span>'
+                  else:
+                      s = '<span style="color:#1d8102">active</span>'
+                  over = ["%s&rarr;%s" % (E(o["Name"]), E(next(iter(o["ActionToUse"]))))
+                          for o in g.get("RuleActionOverrides", [])]
+                  if over:
+                      s += "<br>overrides: " + ", ".join(over)
+                  if g.get("ScopeDownStatement"):
+                      s += "<br>scoped down"
+                  for c in g.get("ManagedRuleGroupConfigs", []):
+                      lvl = c.get("AWSManagedRulesBotControlRuleSet", {}).get("InspectionLevel")
+                      if lvl:
+                          s += "<br>level: " + E(lvl)
+                  parts.append(s + "<br><small>rule: " + E(r["Name"]) + "</small>")
+              return "<hr>".join(parts)
+
+
+          def logging_cell(arn):
+              try:
+                  cfg = W.get_logging_configuration(ResourceArn=arn)["LoggingConfiguration"]
+              except W.exceptions.WAFNonexistentItemException:
+                  return '<span style="color:#d13212">off</span>'
+              dest = cfg["LogDestinationConfigs"][0]
+              kind = {"logs": "CloudWatch Logs", "s3": "S3", "firehose": "Firehose"}.get(dest.split(":")[2], "?")
+              name = dest.split("log-group:", 1)[1].split(":")[0] if ":log-group:" in dest else dest.split(":")[-1]
+              return E(kind) + "<br><small>" + E(name) + "</small>"
+
+
+          def acl_row(summary):
+              acl = W.get_web_acl(Name=summary["Name"], Scope=SCOPE, Id=summary["Id"])["WebACL"]
+              metric = acl["VisibilityConfig"]["MetricName"]
+              if ACLS and metric not in ACLS:
+                  return None
+              rules = list(acl.get("Rules", []))
+              for key in ("PreProcessFirewallManagerRuleGroups", "PostProcessFirewallManagerRuleGroups"):
+                  for g in acl.get(key, []):
+                      rules.append({"Name": "FMS " + g["Name"], "OverrideAction": g.get("OverrideAction", {}),
+                                    "Statement": g.get("FirewallManagerStatement", {})})
+              found = {name: [] for name, _ in GROUPS}
+              label_rules = []
+              for r in rules:
+                  items = []
+                  walk(r.get("Statement"), items)
+                  for kind, v, neg in items:
+                      if kind == "group" and v.get("VendorName") == "AWS" and v.get("Name") in found:
+                          found[v["Name"]].append((r, v))
+                  keys = sorted({("NOT " if neg else "") + v for kind, v, neg in items
+                                 if kind == "label" and v.startswith(PREFIXES)})
+                  if keys:
+                      label_rules.append("<b>%s</b> (%s): %s" % (E(r["Name"]), E(rule_action(r)), E(", ".join(keys))))
+              cells = [E(acl["Name"]) + ("" if metric == acl["Name"] else "<br><small>metric: " + E(metric) + "</small>"),
+                       E(next(iter(acl["DefaultAction"])))]
+              cells += [group_cell(found[name]) for name, _ in GROUPS]
+              cells.append("<br>".join(label_rules) or '<span style="color:#d13212">none</span>')
+              cells.append(logging_cell(acl["ARN"]))
+              return "<tr>" + "".join("<td>%s</td>" % c for c in cells) + "</tr>"
+
+
+          def handler(event, context):
+              if event.get("describe"):
+                  return "Shows which IP-source protections each AWS WAF web ACL has. Read-only."
+              rows, marker = [], None
+              while True:
+                  kw = {"Scope": SCOPE, "Limit": 100}
+                  if marker:
+                      kw["NextMarker"] = marker
+                  page = W.list_web_acls(**kw)
+                  for s in page.get("WebACLs", []):
+                      try:
+                          row = acl_row(s)
+                      except Exception as e:  # show the error in the table instead of failing the widget
+                          row = "<tr><td>%s</td><td colspan=6>error: %s</td></tr>" % (E(s["Name"]), E(str(e)))
+                      if row:
+                          rows.append(row)
+                  marker = page.get("NextMarker")
+                  if not marker or not page.get("WebACLs"):
+                      break
+              head = "".join("<th>%s</th>" % h for h in
+                             ["Web ACL", "Default action"] + [label for _, label in GROUPS] +
+                             ["Rules acting on IP-source labels", "Logging"])
+              if not rows:
+                  return "<p>No web ACLs found for this scope and filter.</p>"
+              return ("<table><tr>%s</tr>%s</table><p><small>Read from the AWS WAF configuration when the widget loads. "
+                      "Count only: the rule group adds labels but does not block. Rules acting on IP-source labels: custom rules "
+                      "with a label match on IP category/provider, IP reputation, anonymous IP or cloud provider labels "
+                      "(their action is shown). The automatic IP category labels do nothing unless such a rule exists."
+                      "</small></p>") % (head, "".join(rows))
+
+  # ---- First-seen alert (optional) ----
+  FirstSeenTopic:
+    Type: AWS::SNS::Topic
+    Condition: AlertEnabled
+    Properties:
+      DisplayName: AWS WAF first-seen IP source
+  FirstSeenSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: AlertEmailSet
+    Properties:
+      TopicArn: !Ref FirstSeenTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+  FirstSeenTable:
+    Type: AWS::DynamoDB::Table
+    Condition: AlertEnabled
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: id, KeyType: HASH }
+  FirstSeenLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: AlertEnabled
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-first-seen"
+      RetentionInDays: 30
+  FirstSeenRole:
+    Type: AWS::IAM::Role
+    Condition: AlertEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: first-seen
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudwatch:ListMetrics
+                Resource: "*"
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !GetAtt FirstSeenTable.Arn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref FirstSeenTopic
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${FirstSeenLogGroup.Arn}:*"
+  FirstSeenFunction:
+    Type: AWS::Lambda::Function
+    Condition: AlertEnabled
+    Properties:
+      Description: First-seen alert for AWS WAF IP category, provider and cloud provider labels
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 120
+      MemorySize: 128
+      Role: !GetAtt FirstSeenRole.Arn
+      LoggingConfig: { LogGroup: !Ref FirstSeenLogGroup }
+      Environment:
+        Variables:
+          TABLE: !Ref FirstSeenTable
+          TOPIC: !Ref FirstSeenTopic
+          SCOPE: !Ref Scope
+          ACLS: !Join [",", !Ref WebAclMetricNames]
+          DASHBOARD_URL: !Sub
+            - "https://${M}.console.aws.amazon.com/cloudwatch/home?region=${M}#dashboards/dashboard/${DashboardName}"
+            - M: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+      Code:
+        ZipFile: |
+          """Email (SNS) the first time a new IP category, proxy/VPN provider or cloud provider label shows up."""
+          import os
+          import boto3
+
+          T, TOPIC, SCOPE, URL = os.environ["TABLE"], os.environ["TOPIC"], os.environ["SCOPE"], os.environ["DASHBOARD_URL"]
+          REGION = os.environ["AWS_REGION"]
+          # CloudFront web ACLs publish their metrics in us-east-1, wherever this function runs.
+          CW = boto3.client("cloudwatch", region_name="us-east-1" if SCOPE == "CLOUDFRONT" else REGION)
+          D, S = boto3.client("dynamodb"), boto3.client("sns")
+          ACLS = [a for a in os.environ.get("ACLS", "").split(",") if a]
+          KINDS = {"awswaf:clientip:network:category": "IP category",
+                   "awswaf:clientip:network:provider": "Proxy/VPN provider",
+                   "awswaf:managed:aws:bot-control:signal:cloud_service_provider": "Cloud provider (Bot Control)"}
+          DIMS = {"CLOUDFRONT": {"LabelNamespace", "LabelName", "WebACL"},
+                  "REGIONAL": {"LabelNamespace", "LabelName", "WebACL", "Region"}}[SCOPE]
+
+
+          def seen(ns, recent):
+              """Label name -> web ACLs, from AWS/WAFV2 label metrics (last 3 hours, or last 2 weeks when seeding)."""
+              kw = {"Namespace": "AWS/WAFV2",
+                    "Dimensions": [{"Name": "LabelNamespace", "Value": ns}, {"Name": "LabelName"}, {"Name": "WebACL"}]}
+              if recent:
+                  kw["RecentlyActive"] = "PT3H"
+              out = {}
+              for page in CW.get_paginator("list_metrics").paginate(**kw):
+                  for m in page["Metrics"]:
+                      d = {x["Name"]: x["Value"] for x in m["Dimensions"]}
+                      if set(d) != DIMS or (SCOPE == "REGIONAL" and d["Region"] != REGION):
+                          continue
+                      if ACLS and d["WebACL"] not in ACLS:
+                          continue
+                      out.setdefault(d["LabelName"], set()).add(d["WebACL"])
+              return out
+
+
+          def handler(event, context):
+              seeded = "Item" in D.get_item(TableName=T, Key={"id": {"S": "meta:seeded"}}, ConsistentRead=True)
+              new = []
+              for ns, kind in KINDS.items():
+                  for name, acls in sorted(seen(ns, recent=seeded).items()):
+                      try:
+                          D.put_item(TableName=T, ConditionExpression="attribute_not_exists(id)",
+                                     Item={"id": {"S": ns + ":" + name}, "webAcls": {"S": ",".join(sorted(acls))}})
+                          new.append("%s: %s (web ACL: %s)" % (kind, name, ", ".join(sorted(acls))))
+                      except D.exceptions.ConditionalCheckFailedException:
+                          pass
+              if not seeded:
+                  D.put_item(TableName=T, Item={"id": {"S": "meta:seeded"}})
+              elif new:
+                  S.publish(TopicArn=TOPIC, Subject="AWS WAF: new IP source label seen",
+                            Message="First time seen in the AWS WAF label metrics:\n" + "\n".join(new) + "\n\nDashboard: " + URL)
+              return {"seeded": seeded, "new": new}
+
+  FirstSeenSchedule:
+    Type: AWS::Events::Rule
+    Condition: AlertEnabled
+    Properties:
+      ScheduleExpression: !Sub "rate(${CheckEveryMinutes} minutes)"
+      Targets:
+        - Id: first-seen
+          Arn: !GetAtt FirstSeenFunction.Arn
+  FirstSeenPermission:
+    Type: AWS::Lambda::Permission
+    Condition: AlertEnabled
+    Properties:
+      FunctionName: !Ref FirstSeenFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt FirstSeenSchedule.Arn
+Outputs:
+  DashboardUrl:
+    Description: Metrics dashboard.
+    Value: !Sub
+      - "https://${M}.console.aws.amazon.com/cloudwatch/home?region=${M}#dashboards/dashboard/${DashboardName}"
+      - M: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+  LogsDashboardUrl:
+    Condition: HasLogs
+    Description: WAF log drill-down dashboard (Logs Insights, billed per GB scanned).
+    Value: !Sub
+      - "https://${M}.console.aws.amazon.com/cloudwatch/home?region=${M}#dashboards/dashboard/${DashboardName}-Logs"
+      - M: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+  CoverageFunctionArn:
+    Condition: UseCoverage
+    Description: Custom widget function. Dashboard viewers need lambda:InvokeFunction on it.
+    Value: !GetAtt CoverageFunction.Arn
+  FirstSeenTopicArn:
+    Condition: AlertEnabled
+    Description: SNS topic for first-seen alerts. Subscribe more endpoints here.
+    Value: !Ref FirstSeenTopic

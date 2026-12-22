@@ -1,0 +1,312 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  AWS WAF IP-source posture: how much traffic from proxies, VPNs, hosting networks and known-bad IPs reaches
+  your web ACLs and how much of it gets through. Built on the AWS WAF label metrics (AWS/WAFV2), so it needs
+  no logging and shows history right away. Optional: live coverage table of each web ACL's protections,
+  WAF-log drill-down dashboard, first-seen alert. Requires CAPABILITY_IAM when the coverage table or alert is on.
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Which web ACLs }
+        Parameters: [Scope, WebAclMetricNames]
+      - Label: { default: Dashboards }
+        Parameters: [DashboardName, IncludeConfigCoverage, WafLogGroupNames]
+      - Label: { default: First-seen alert (optional) }
+        Parameters: [EnableFirstSeenAlert, AlertEmail, CheckEveryMinutes]
+    ParameterLabels:
+      Scope: { default: Web ACL scope }
+      WebAclMetricNames: { default: Web ACL metric names (empty = all) }
+      DashboardName: { default: Dashboard name }
+      IncludeConfigCoverage: { default: Show live coverage table }
+      WafLogGroupNames: { default: WAF log groups for the drill-down (optional) }
+      EnableFirstSeenAlert: { default: Enable first-seen alert }
+      AlertEmail: { default: Alert email (optional) }
+      CheckEveryMinutes: { default: Alert check interval (minutes) }
+Parameters:
+  Scope:
+    Type: String
+    Default: CLOUDFRONT
+    AllowedValues: [CLOUDFRONT, REGIONAL]
+    Description: >
+      CLOUDFRONT for web ACLs on CloudFront distributions (their metrics and logs are in us-east-1; the stack
+      can run in any Region). REGIONAL for web ACLs on ALB, API Gateway, AppSync, Cognito, App Runner or
+      Verified Access: deploy the stack in the web ACLs' Region.
+  WebAclMetricNames:
+    Type: CommaDelimitedList
+    Default: ""
+    AllowedPattern: "^[A-Za-z0-9_#:./-]{0,255}$"
+    Description: >
+      Leave empty to cover every web ACL of this scope in this Region, including ones added later. Or list
+      web ACL CloudWatch metric names, comma separated, no spaces. The metric name is often the web ACL name;
+      check with: aws wafv2 get-web-acl ... --query WebACL.VisibilityConfig.MetricName
+  DashboardName:
+    Type: String
+    Default: WAF-IP-Source-Posture
+    AllowedPattern: "^[A-Za-z0-9_-]{1,250}$"
+    Description: >
+      Name of the metrics dashboard (unique in the account; dashboards are not per Region). The log
+      drill-down dashboard gets the suffix -Logs.
+  IncludeConfigCoverage:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Adds a table that reads each web ACL's configuration when the dashboard loads (IP reputation, anonymous
+      IP and Bot Control rule groups, Count mode, rules acting on IP-source labels, logging). Creates a small
+      read-only Lambda function; dashboard viewers need lambda:InvokeFunction on it.
+  WafLogGroupNames:
+    Type: CommaDelimitedList
+    Default: ""
+    AllowedPattern: "^(aws-waf-logs-[A-Za-z0-9_./#-]{1,499})?$"
+    Description: >
+      Optional. CloudWatch Logs log groups that receive these web ACLs' logs (JSON format), comma separated,
+      no spaces. Adds a second dashboard with Logs Insights drill-downs (hosts, paths, IPs, providers). Its
+      widgets are billed per GB scanned each time it loads. Leave empty to skip.
+  EnableFirstSeenAlert:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Notify through SNS the first time a new IP category, proxy/VPN provider or Bot Control cloud provider
+      label shows up. Creates a Lambda function, a DynamoDB table and an SNS topic.
+  AlertEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: >
+      Optional email subscriber for the alert (confirm the subscription email). Leave empty to subscribe
+      other endpoints (chat, SMS, Lambda) to the topic in the FirstSeenTopicArn output yourself.
+  CheckEveryMinutes:
+    Type: Number
+    Default: 60
+    MinValue: 5
+    MaxValue: 180
+    Description: How often the alert checks the label metrics. Each check looks at the last 3 hours.
+Conditions:
+  IsRegional: !Equals [!Ref Scope, REGIONAL]
+  FilterAcls: !Not [!Equals [!Join ["", !Ref WebAclMetricNames], ""]]
+  HasLogs: !Not [!Equals [!Join ["", !Ref WafLogGroupNames], ""]]
+  UseCoverage: !Equals [!Ref IncludeConfigCoverage, "true"]
+  AlertEnabled: !Equals [!Ref EnableFirstSeenAlert, "true"]
+  AlertEmailSet: !And [!Condition AlertEnabled, !Not [!Equals [!Ref AlertEmail, ""]]]
+Resources:
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Ref DashboardName
+      DashboardBody: !Sub
+        - |
+          @@MAIN_BODY@@
+        # L: label metrics, T: web ACL totals. Exact-match filters on Region and web ACL metric names.
+        - L: !If
+            - IsRegional
+            - !Sub
+              - '{AWS/WAFV2,LabelName,LabelNamespace,Region,WebACL} Region=\"${AWS::Region}\"${F}'
+              - F: !If [FilterAcls, !Sub [' WebACL=(\"${X}\")', { X: !Join ['\" OR \"', !Ref WebAclMetricNames] }], ""]
+            - !Sub
+              - '{AWS/WAFV2,LabelName,LabelNamespace,WebACL}${F}'
+              - F: !If [FilterAcls, !Sub [' WebACL=(\"${X}\")', { X: !Join ['\" OR \"', !Ref WebAclMetricNames] }], ""]
+          T: !If
+            - IsRegional
+            - !Sub
+              - '{AWS/WAFV2,Region,Rule,WebACL} Region=\"${AWS::Region}\" Rule=\"ALL\"${F}'
+              - F: !If [FilterAcls, !Sub [' WebACL=(\"${X}\")', { X: !Join ['\" OR \"', !Ref WebAclMetricNames] }], ""]
+            - !Sub
+              - '{AWS/WAFV2,Rule,WebACL} Rule=\"ALL\"${F}'
+              - F: !If [FilterAcls, !Sub [' WebACL=(\"${X}\")', { X: !Join ['\" OR \"', !Ref WebAclMetricNames] }], ""]
+          NC: 'LabelNamespace=\"awswaf:clientip:network:category\"'
+          NI: 'LabelNamespace=\"awswaf:managed:aws:amazon-ip-list\"'
+          NA: 'LabelNamespace=\"awswaf:managed:aws:anonymous-ip-list\"'
+          MA: 'MetricName=\"AllowedRequests\"'
+          MX: 'MetricName=(\"AllowedRequests\" OR \"BlockedRequests\" OR \"ChallengeRequests\" OR \"CaptchaRequests\")'
+          MR: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+          ScopeText: !If [IsRegional, regional web ACLs, CloudFront web ACLs]
+          AclText: !If [FilterAcls, !Sub [" (${X})", { X: !Join [", ", !Ref WebAclMetricNames] }], " (all web ACLs)"]
+          LogsLink: !If
+            - HasLogs
+            - !Sub
+              - "[Open the WAF log drill-down](https://${M}.console.aws.amazon.com/cloudwatch/home?region=${M}#dashboards/dashboard/${DashboardName}-Logs) to see what allowed requests reached."
+              - M: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+            - Add WAF log groups to the stack (WafLogGroupNames) for a drill-down on what allowed requests reached.
+          CoverageWidget: !If
+            - UseCoverage
+            - !Sub '{"type": "custom", "width": 24, "height": 8, "properties": {"title": "Coverage: IP-source protections per web ACL (live configuration)", "endpoint": "${CoverageFunction.Arn}", "updateOn": {"refresh": true, "resize": false, "timeRange": false}}},'
+            - ""
+  LogsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Condition: HasLogs
+    Properties:
+      DashboardName: !Sub "${DashboardName}-Logs"
+      DashboardBody: !Sub
+        - |
+          @@LOGS_BODY@@
+        - SRC: !Sub ["SOURCE '${X}'", { X: !Join ["' | SOURCE '", !Ref WafLogGroupNames] }]
+          MR: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+  # ---- Coverage table (custom widget, read-only) ----
+  CoverageLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: UseCoverage
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-coverage"
+      RetentionInDays: 30
+  CoverageRole:
+    Type: AWS::IAM::Role
+    Condition: UseCoverage
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-web-acls
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: wafv2:ListWebACLs
+                Resource: "*"
+              - Effect: Allow
+                Action: [wafv2:GetWebACL, wafv2:GetLoggingConfiguration]
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:wafv2:${M}:${AWS::AccountId}:${S}/webacl/*/*"
+                  - S: !If [IsRegional, regional, global]
+                    M: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${CoverageLogGroup.Arn}:*"
+  CoverageFunction:
+    Type: AWS::Lambda::Function
+    Condition: UseCoverage
+    Properties:
+      Description: CloudWatch custom widget - IP-source protection coverage of AWS WAF web ACLs (read-only)
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt CoverageRole.Arn
+      LoggingConfig: { LogGroup: !Ref CoverageLogGroup }
+      Environment:
+        Variables:
+          SCOPE: !Ref Scope
+          ACLS: !Join [",", !Ref WebAclMetricNames]
+      Code:
+        ZipFile: |
+          @@COVERAGE_CODE@@
+  # ---- First-seen alert (optional) ----
+  FirstSeenTopic:
+    Type: AWS::SNS::Topic
+    Condition: AlertEnabled
+    Properties:
+      DisplayName: AWS WAF first-seen IP source
+  FirstSeenSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: AlertEmailSet
+    Properties:
+      TopicArn: !Ref FirstSeenTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+  FirstSeenTable:
+    Type: AWS::DynamoDB::Table
+    Condition: AlertEnabled
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: id, KeyType: HASH }
+  FirstSeenLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: AlertEnabled
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-first-seen"
+      RetentionInDays: 30
+  FirstSeenRole:
+    Type: AWS::IAM::Role
+    Condition: AlertEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: first-seen
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudwatch:ListMetrics
+                Resource: "*"
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !GetAtt FirstSeenTable.Arn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref FirstSeenTopic
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${FirstSeenLogGroup.Arn}:*"
+  FirstSeenFunction:
+    Type: AWS::Lambda::Function
+    Condition: AlertEnabled
+    Properties:
+      Description: First-seen alert for AWS WAF IP category, provider and cloud provider labels
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 120
+      MemorySize: 128
+      Role: !GetAtt FirstSeenRole.Arn
+      LoggingConfig: { LogGroup: !Ref FirstSeenLogGroup }
+      Environment:
+        Variables:
+          TABLE: !Ref FirstSeenTable
+          TOPIC: !Ref FirstSeenTopic
+          SCOPE: !Ref Scope
+          ACLS: !Join [",", !Ref WebAclMetricNames]
+          DASHBOARD_URL: !Sub
+            - "https://${M}.console.aws.amazon.com/cloudwatch/home?region=${M}#dashboards/dashboard/${DashboardName}"
+            - M: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+      Code:
+        ZipFile: |
+          @@FIRSTSEEN_CODE@@
+  FirstSeenSchedule:
+    Type: AWS::Events::Rule
+    Condition: AlertEnabled
+    Properties:
+      ScheduleExpression: !Sub "rate(${CheckEveryMinutes} minutes)"
+      Targets:
+        - Id: first-seen
+          Arn: !GetAtt FirstSeenFunction.Arn
+  FirstSeenPermission:
+    Type: AWS::Lambda::Permission
+    Condition: AlertEnabled
+    Properties:
+      FunctionName: !Ref FirstSeenFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt FirstSeenSchedule.Arn
+Outputs:
+  DashboardUrl:
+    Description: Metrics dashboard.
+    Value: !Sub
+      - "https://${M}.console.aws.amazon.com/cloudwatch/home?region=${M}#dashboards/dashboard/${DashboardName}"
+      - M: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+  LogsDashboardUrl:
+    Condition: HasLogs
+    Description: WAF log drill-down dashboard (Logs Insights, billed per GB scanned).
+    Value: !Sub
+      - "https://${M}.console.aws.amazon.com/cloudwatch/home?region=${M}#dashboards/dashboard/${DashboardName}-Logs"
+      - M: !If [IsRegional, !Ref "AWS::Region", us-east-1]
+  CoverageFunctionArn:
+    Condition: UseCoverage
+    Description: Custom widget function. Dashboard viewers need lambda:InvokeFunction on it.
+    Value: !GetAtt CoverageFunction.Arn
+  FirstSeenTopicArn:
+    Condition: AlertEnabled
+    Description: SNS topic for first-seen alerts. Subscribe more endpoints here.
+    Value: !Ref FirstSeenTopic
