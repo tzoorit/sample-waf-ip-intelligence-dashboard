@@ -115,7 +115,7 @@ to run its Lambda function.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `Scope` | `CLOUDFRONT` | `CLOUDFRONT` (the stack can run in any Region and reads us-east-1) or `REGIONAL` (reads the stack's Region). |
-| `WebAclMetricNames` | empty = all | Web ACL CloudWatch metric names, comma separated, no spaces. Empty also covers web ACLs added later. |
+| `WebAclMetricNames` | empty = all | Web ACL CloudWatch **metric** names, comma separated, no spaces. Not the web ACL names: they often differ (for example `my-web-acl` vs `MyWebACL`), and an entry that matches no metric name leaves the dashboard empty. Empty also covers web ACLs added later. |
 | `DashboardName` | `WAF-IP-Source-Posture` | The drill-down dashboard gets the suffix `-Logs`. |
 | `IncludeConfigCoverage` | `true` | Coverage table (read-only Lambda function). |
 | `WafLogGroupNames` | empty | Log groups for the drill-down dashboard. Empty = no drill-down. |
@@ -174,19 +174,62 @@ invoke its function. Grant that permission accordingly.
   start over.
 - IP category labels are available in all Regions where AWS WAF is available except Middle East (Bahrain).
 
+## Test your deployment
+
+`tests/verify_dashboard.py` checks a deployed stack against independent sources and changes nothing:
+
+```bash
+python3 tests/verify_dashboard.py --stack-name waf-ip-intelligence --region us-east-1 [--profile P] [--logs]
+```
+
+It needs Python 3 with boto3 and read access to CloudFormation, CloudWatch, AWS WAF, CloudFront, Lambda
+(invoke the coverage function) and, with `--logs`, CloudWatch Logs Insights. It checks:
+
+1. **Web ACL filter**: every `WebAclMetricNames` entry is a metric name. A web ACL name gets a FAIL that shows
+   the right metric name.
+2. **Metrics exist**: each covered web ACL has request totals and label metrics in the schema the dashboard reads.
+3. **Dashboard values**: every metric widget is evaluated with the dashboard's own expressions and compared with
+   values computed from explicitly listed metrics (no SEARCH, no metric math). The request totals behind the
+   share-of-traffic graphs are checked the same way.
+4. **Per-resource copy**: label metrics per web ACL agree with AWS WAF's per-resource copy of the same metrics.
+5. **Logs** (`--logs`, billed per GB scanned): label counts per action in the WAF logs match the label metrics.
+6. **Coverage widget**: the function runs and returns one row per covered web ACL, without errors.
+
+The script exits with 1 if a check fails. WARN lines are expected when a web ACL simply had no labeled traffic.
+Add `--redact` to replace web ACL names before you share the output.
+
+`tests/regional-lab.yaml` creates a small regional test target: an IAM-authorized API Gateway REST API (unsigned
+callers get 403), a regional web ACL with the IP reputation, Anonymous IP and Bot Control (common) rule groups and
+logging, and a Lambda function that sends test requests. Use it to try the `REGIONAL` scope, then delete it. Its
+traffic comes from AWS IP addresses, so it produces Bot Control cloud provider labels but no IP category labels.
+
+## If the dashboard shows no data
+
+Run `tests/verify_dashboard.py` first. The usual causes:
+
+- **`WebAclMetricNames` lists web ACL names instead of metric names.** Every widget comes up empty. The coverage
+  table shows a red "No data for" line naming the right metric name.
+- **Wrong Region for `REGIONAL`.** Regional web ACLs publish metrics in their own Region; deploy the stack there.
+- **The web ACL has CloudWatch metrics turned off** (`VisibilityConfig.CloudWatchMetricsEnabled = false`).
+- **No such traffic.** Label metrics are only published when nonzero, so a label nobody sent shows "No data".
+  Traffic from AWS addresses, for example, gets no IP category labels and no hosting-provider label.
+- **The rule group that adds the label isn't in the web ACL.** IP reputation and Anonymous IP labels need those
+  rule groups; the cloud provider signal needs Bot Control. The coverage table shows what is missing.
+- **Nothing in the last two weeks.** SEARCH only finds metrics that reported in the last two weeks.
+- **The drill-down is empty.** It needs logging to CloudWatch Logs; logs sent to S3 or Firehose can't be queried.
+
 ## Tested
 
-Tested in December 2026 in one AWS account with 13 CloudFront web ACLs and 1 regional web ACL:
-- every metric widget evaluated through GetMetricData and rendered through GetMetricWidgetImage; the numbers
-  matched the WAF logs of the same web ACL;
-- every drill-down query run against real WAF logs;
-- the coverage widget invoked for all web ACLs, for one filtered web ACL, for a regional web ACL, and from a
-  stack in another Region with `Scope=CLOUDFRONT`;
+Tested in December 2026 in one AWS account with 13 CloudFront web ACLs and 1 regional test web ACL, using
+`tests/verify_dashboard.py`:
+- CloudFront scope, all web ACLs, one web ACL, and a filter given a web ACL name instead of a metric name;
+- REGIONAL scope with live traffic from `tests/regional-lab.yaml`;
+- every metric widget and the request totals matched explicitly listed metrics; label metrics matched the
+  per-resource copy and the WAF logs of every web ACL that logs to CloudWatch Logs;
+- the coverage widget for all web ACLs, one web ACL, a regional web ACL, a mistaken filter, and from a stack in
+  another Region with `Scope=CLOUDFRONT`;
 - the alert function: first run (silent), repeat run (nothing new), and a removed name detected again and
   published.
-
-The regional dashboards deployed and resolved correctly, but the test account had no recent regional label
-traffic, so regional numbers were not compared against logs.
 
 ## Teardown
 
@@ -201,6 +244,8 @@ This removes the dashboards, functions, table and topic. WAF metrics, logs and w
 - `template.yaml`: the CloudFormation template. Deploy this file. It is generated; don't edit it by hand.
 - `src/`: the sources it is generated from: `gen.py` (dashboard layout), `skeleton.yaml` (template skeleton),
   `coverage.py` and `firstseen.py` (Lambda code, inlined into the template).
+- `tests/verify_dashboard.py`: checks a deployed stack (see [Test your deployment](#test-your-deployment)).
+- `tests/regional-lab.yaml`: a temporary regional test target.
 
 To change the template, edit `src/` and regenerate:
 

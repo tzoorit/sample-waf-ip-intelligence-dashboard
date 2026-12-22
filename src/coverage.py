@@ -70,8 +70,7 @@ def logging_cell(arn):
     return E(kind) + "<br><small>" + E(name) + "</small>"
 
 
-def acl_row(summary):
-    acl = W.get_web_acl(Name=summary["Name"], Scope=SCOPE, Id=summary["Id"])["WebACL"]
+def acl_row(acl):
     metric = acl["VisibilityConfig"]["MetricName"]
     if ACLS and metric not in ACLS:
         return None
@@ -103,7 +102,7 @@ def acl_row(summary):
 def handler(event, context):
     if event.get("describe"):
         return "Shows which IP-source protections each AWS WAF web ACL has. Read-only."
-    rows, marker = [], None
+    rows, marker, metrics = [], None, {}
     while True:
         kw = {"Scope": SCOPE, "Limit": 100}
         if marker:
@@ -111,7 +110,9 @@ def handler(event, context):
         page = W.list_web_acls(**kw)
         for s in page.get("WebACLs", []):
             try:
-                row = acl_row(s)
+                acl = W.get_web_acl(Name=s["Name"], Scope=SCOPE, Id=s["Id"])["WebACL"]
+                metrics[acl["VisibilityConfig"]["MetricName"]] = acl["Name"]
+                row = acl_row(acl)
             except Exception as e:  # show the error in the table instead of failing the widget
                 row = "<tr><td>%s</td><td colspan=6>error: %s</td></tr>" % (E(s["Name"]), E(str(e)))
             if row:
@@ -119,12 +120,25 @@ def handler(event, context):
         marker = page.get("NextMarker")
         if not marker or not page.get("WebACLs"):
             break
+    # Filter entries that match no web ACL metric name make the whole dashboard silently empty: say so.
+    warn = ""
+    missing = [a for a in ACLS if a not in metrics]
+    if missing:
+        names = {v: k for k, v in metrics.items()}
+        items = []
+        for a in missing:
+            if a in names:
+                items.append("<b>%s</b> is a web ACL name; its CloudWatch metric name is <b>%s</b>" % (E(a), E(names[a])))
+            else:
+                items.append("<b>%s</b> matches no %s web ACL metric name" % (E(a), E(SCOPE)))
+        warn = ('<p style="color:#d13212"><b>No data for: </b>%s. Update the stack parameter WebAclMetricNames '
+                '(it takes metric names, not web ACL names); the other widgets read the same filter.</p>') % "; ".join(items)
     head = "".join("<th>%s</th>" % h for h in
                    ["Web ACL", "Default action"] + [label for _, label in GROUPS] +
                    ["Rules acting on IP-source labels", "Logging"])
     if not rows:
-        return "<p>No web ACLs found for this scope and filter.</p>"
-    return ("<table><tr>%s</tr>%s</table><p><small>Read from the AWS WAF configuration when the widget loads. "
+        return warn + "<p>No web ACLs found for this scope and filter.</p>"
+    return warn + ("<table><tr>%s</tr>%s</table><p><small>Read from the AWS WAF configuration when the widget loads. "
             "Count only: the rule group adds labels but does not block. Rules acting on IP-source labels: custom rules "
             "with a label match on IP category/provider, IP reputation, anonymous IP or cloud provider labels "
             "(their action is shown). The automatic IP category labels do nothing unless such a rule exists."

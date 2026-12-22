@@ -1,0 +1,155 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Test lab for the REGIONAL scope of the WAF IP intelligence dashboard. Creates an API Gateway REST API
+  (IAM-authorized: unsigned callers get 403), a regional web ACL with the IP reputation, Anonymous IP and Bot
+  Control (common) rule groups and logging to CloudWatch Logs, and a Lambda function that sends test requests from
+  AWS IP addresses. AWS WAF evaluates requests before API Gateway authorization, so every request gets labels.
+  Delete the stack when done. Costs: web ACL, rules and Bot Control are prorated hourly; requests are a few cents.
+Resources:
+  Api:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub "${AWS::StackName}-api"
+      EndpointConfiguration: { Types: [REGIONAL] }
+  Method:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref Api
+      ResourceId: !GetAtt Api.RootResourceId
+      HttpMethod: GET
+      AuthorizationType: AWS_IAM
+      Integration:
+        Type: MOCK
+        RequestTemplates: { application/json: '{"statusCode": 200}' }
+        IntegrationResponses:
+          - StatusCode: "200"
+            ResponseTemplates: { application/json: '{"lab": "ok"}' }
+      MethodResponses:
+        - StatusCode: "200"
+  Deployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: Method
+    Properties:
+      RestApiId: !Ref Api
+  Stage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref Api
+      DeploymentId: !Ref Deployment
+      StageName: lab
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub "${AWS::StackName}-acl"
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub "${AWS::StackName}-acl"
+      Rules:
+        - Name: ip-reputation
+          Priority: 0
+          OverrideAction: { None: {} }
+          Statement: { ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesAmazonIpReputationList } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: ip-reputation }
+        - Name: anonymous-ip
+          Priority: 1
+          OverrideAction: { None: {} }
+          Statement: { ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesAnonymousIpList } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: anonymous-ip }
+        - Name: bot-control
+          Priority: 2
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesBotControlRuleSet
+              ManagedRuleGroupConfigs:
+                - AWSManagedRulesBotControlRuleSet: { InspectionLevel: COMMON }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: bot-control }
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    DependsOn: Stage
+    Properties:
+      WebACLArn: !GetAtt WebAcl.Arn
+      ResourceArn: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/${Api}/stages/lab"
+  WafLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "aws-waf-logs-${AWS::StackName}"
+      RetentionInDays: 1
+  WafLogging:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Properties:
+      ResourceArn: !GetAtt WebAcl.Arn
+      LogDestinationConfigs: [!GetAtt WafLogGroup.Arn]
+  TrafficLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-traffic"
+      RetentionInDays: 1
+  TrafficRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: invoke-lab-api
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: execute-api:Invoke
+                Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/lab/GET/"
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${TrafficLogGroup.Arn}:*"
+  TrafficFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Sends test requests to the lab API (SigV4-signed and unsigned, several user agents)
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 300
+      Role: !GetAtt TrafficRole.Arn
+      LoggingConfig: { LogGroup: !Ref TrafficLogGroup }
+      Environment:
+        Variables:
+          URL: !Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com/lab/"
+      Code:
+        ZipFile: |
+          import os, urllib.request, urllib.error, boto3
+          from botocore.auth import SigV4Auth
+          from botocore.awsrequest import AWSRequest
+          URL, REGION = os.environ["URL"], os.environ["AWS_REGION"]
+          UAS = ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+                 "Chrome/131.0.0.0 Safari/537.36", "python-requests/2.32.3", "curl/8.7.1"]
+          def handler(event, context):
+              creds = boto3.Session().get_credentials().get_frozen_credentials()
+              out = {}
+              for i in range(int(event.get("count", 60))):
+                  req = AWSRequest(method="GET", url=URL, headers={"User-Agent": UAS[i % len(UAS)]})
+                  if i % 4:
+                      SigV4Auth(creds, "execute-api", REGION).add_auth(req)
+                  r = urllib.request.Request(URL, headers=dict(req.headers), method="GET")
+                  try:
+                      code = urllib.request.urlopen(r, timeout=5).status
+                  except urllib.error.HTTPError as e:
+                      code = e.code
+                  except Exception as e:
+                      code = type(e).__name__
+                  key = "%s %s" % ("signed" if i % 4 else "unsigned", code)
+                  out[key] = out.get(key, 0) + 1
+              return out
+Outputs:
+  ApiUrl:
+    Value: !Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com/lab/"
+  WebAclMetricName:
+    Value: !Sub "${AWS::StackName}-acl"
+  WafLogGroupName:
+    Value: !Ref WafLogGroup
+  TrafficFunctionName:
+    Value: !Ref TrafficFunction

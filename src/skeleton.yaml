@@ -36,9 +36,10 @@ Parameters:
     Default: ""
     AllowedPattern: "^[A-Za-z0-9_#:./-]{0,255}$"
     Description: >
-      Leave empty to cover every web ACL of this scope in this Region, including ones added later. Or list
-      web ACL CloudWatch metric names, comma separated, no spaces. The metric name is often the web ACL name;
-      check with: aws wafv2 get-web-acl ... --query WebACL.VisibilityConfig.MetricName
+      Leave empty to cover every web ACL of this scope, including ones added later. Or list web ACL
+      CloudWatch METRIC names (not web ACL names), comma separated, no spaces. They often differ, and a wrong
+      entry leaves the dashboard empty. Check with: aws wafv2 get-web-acl ... --query
+      WebACL.VisibilityConfig.MetricName
   DashboardName:
     Type: String
     Default: WAF-IP-Source-Posture
