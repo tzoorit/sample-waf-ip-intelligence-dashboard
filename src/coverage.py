@@ -1,5 +1,5 @@
 """CloudWatch custom widget: read-only IP-source protection coverage of each web ACL."""
-import html, os
+import html, os, re
 import boto3
 
 SCOPE = os.environ["SCOPE"]
@@ -12,6 +12,11 @@ PREFIXES = ("awswaf:clientip:network:", "awswaf:managed:aws:amazon-ip-list:",
             "awswaf:managed:aws:anonymous-ip-list:",
             "awswaf:managed:aws:bot-control:signal:cloud_service_provider")
 E = html.escape
+
+
+def soft(s):
+    """Escaped name with line-break hints after : and _ and between camelCase words, for narrow columns."""
+    return re.sub(r"([a-z])([A-Z])", r"\1<wbr>\2", E(s)).replace(":", ":<wbr>").replace("_", "_<wbr>")
 
 
 def walk(st, out, neg=False):
@@ -45,7 +50,7 @@ def group_cell(found):
             s = '<span style="color:#d13212">Count only (labels, no action)</span>'
         else:
             s = '<span style="color:#1d8102">active</span>'
-        over = ["%s&rarr;%s" % (E(o["Name"]), E(next(iter(o["ActionToUse"]))))
+        over = ["%s&rarr;<wbr>%s" % (soft(o["Name"]), E(next(iter(o["ActionToUse"]))))
                 for o in g.get("RuleActionOverrides", [])]
         if over:
             s += "<br>overrides: " + ", ".join(over)
@@ -55,7 +60,7 @@ def group_cell(found):
             lvl = c.get("AWSManagedRulesBotControlRuleSet", {}).get("InspectionLevel")
             if lvl:
                 s += "<br>level: " + E(lvl)
-        parts.append(s + "<br><small>rule: " + E(r["Name"]) + "</small>")
+        parts.append(s + "<br><small>rule: " + soft(r["Name"]) + "</small>")
     return "<hr>".join(parts)
 
 
@@ -67,7 +72,7 @@ def logging_cell(arn):
     dest = cfg["LogDestinationConfigs"][0]
     kind = {"logs": "CloudWatch Logs", "s3": "S3", "firehose": "Firehose"}.get(dest.split(":")[2], "?")
     name = dest.split("log-group:", 1)[1].split(":")[0] if ":log-group:" in dest else dest.split(":")[-1]
-    return E(kind) + "<br><small>" + E(name) + "</small>"
+    return E(kind) + '<br><small style="overflow-wrap:anywhere">' + E(name) + "</small>"
 
 
 def acl_row(acl):
@@ -90,13 +95,16 @@ def acl_row(acl):
         keys = sorted({("NOT " if neg else "") + v for kind, v, neg in items
                        if kind == "label" and v.startswith(PREFIXES)})
         if keys:
-            label_rules.append("<b>%s</b> (%s): %s" % (E(r["Name"]), E(rule_action(r)), E(", ".join(keys))))
+            label_rules.append("<b>%s</b> (%s): %s" % (E(r["Name"]), E(rule_action(r)), soft(", ".join(keys))))
     cells = [E(acl["Name"]) + ("" if metric == acl["Name"] else "<br><small>metric: " + E(metric) + "</small>"),
              E(next(iter(acl["DefaultAction"])))]
     cells += [group_cell(found[name]) for name, _ in GROUPS]
     cells.append("<br>".join(label_rules) or '<span style="color:#d13212">none</span>')
     cells.append(logging_cell(acl["ARN"]))
-    return "<tr>" + "".join("<td>%s</td>" % c for c in cells) + "</tr>"
+    # Rule-group and label-rule cells hold long names with no break points; let only those break anywhere,
+    # so the table fits narrow widgets without splitting short words in the other columns.
+    wrap = ['<td style="overflow-wrap:anywhere">' if 1 < i < len(cells) - 1 else "<td>" for i in range(len(cells))]
+    return "<tr>" + "".join("%s%s</td>" % (t, c) for t, c in zip(wrap, cells)) + "</tr>"
 
 
 def handler(event, context):
@@ -133,12 +141,13 @@ def handler(event, context):
                 items.append("<b>%s</b> matches no %s web ACL metric name" % (E(a), E(SCOPE)))
         warn = ('<p style="color:#d13212"><b>No data for: </b>%s. Update the stack parameter WebAclMetricNames '
                 '(it takes metric names, not web ACL names); the other widgets read the same filter.</p>') % "; ".join(items)
-    head = "".join("<th>%s</th>" % h for h in
+    # The console styles headers nowrap; let them wrap so the table fits narrow widgets.
+    head = "".join('<th style="white-space:normal">%s</th>' % h for h in
                    ["Web ACL", "Default action"] + [label for _, label in GROUPS] +
                    ["Rules acting on IP-source labels", "Logging"])
     if not rows:
         return warn + "<p>No web ACLs found for this scope and filter.</p>"
-    return warn + ("<table><tr>%s</tr>%s</table><p><small>Read from the AWS WAF configuration when the widget loads. "
+    return warn + ("<table style=\"width:100%%\"><tr>%s</tr>%s</table><p><small>Read from the AWS WAF configuration when the widget loads. "
             "Count only: the rule group adds labels but does not block. Rules acting on IP-source labels: custom rules "
             "with a label match on IP category/provider, IP reputation, anonymous IP or cloud provider labels "
             "(their action is shown). The automatic IP category labels do nothing unless such a rule exists."

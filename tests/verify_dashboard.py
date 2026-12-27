@@ -85,7 +85,7 @@ def get_metric_values(cw, queries, start, end):
 
 # --- SEARCH emulation: exact schema, exact quoted terms, as used by the template -----------------------------
 
-TERM = re.compile(r'(\w+)=(?:"([^"]*)"|\(([^)]*)\))')
+TERM = re.compile(r'(NOT )?(\w+)=(?:"([^"]*)"|\(([^)]*)\))')
 
 
 def parse_search(expr):
@@ -94,8 +94,8 @@ def parse_search(expr):
         return None
     parts = [p.strip() for p in m.group(1).split(",")]
     terms = {}
-    for k, single, multi in TERM.findall(m.group(2)):
-        terms[k] = {single} if single else set(re.findall(r'"([^"]*)"', multi))
+    for neg, k, single, multi in TERM.findall(m.group(2)):  # NOT k=... is stored as "NOT k"
+        terms[neg + k] = {single} if single else set(re.findall(r'"([^"]*)"', multi))
     return parts[0], tuple(sorted(parts[1:])), terms, m.group(3)
 
 
@@ -106,7 +106,8 @@ def resolve(inventory, namespace, schema, terms):
             continue
         if "MetricName" in terms and name not in terms["MetricName"]:
             continue
-        if all(dims.get(k) in v for k, v in terms.items() if k != "MetricName"):
+        if all((dims.get(k[4:]) not in v) if k.startswith("NOT ") else (dims.get(k) in v)
+               for k, v in terms.items() if k != "MetricName"):
             hits.append((name, dims))
     return hits
 
@@ -124,7 +125,8 @@ def sum_series(series_list):
 
 
 def apply(x, op, y):
-    f = (lambda a, b: a * b) if op == "*" else (lambda a, b: a / b if b else None)
+    f = {"*": lambda a, b: a * b, "/": lambda a, b: a / b if b else None,
+         "+": lambda a, b: a + b, "-": lambda a, b: a - b}[op]
     if isinstance(x, Series) and isinstance(y, Series):
         r = {t: f(v, y[t]) for t, v in x.items() if t in y}
     elif isinstance(x, Series):
@@ -137,10 +139,10 @@ def apply(x, op, y):
 
 
 def evaluate(expr, arrays, scalars):
-    """Evaluates the metric math the template uses: numbers, ids, SUM(id), * and / (left to right)."""
+    """Evaluates the metric math the template uses: numbers, ids, SUM(id), * / + - (left to right)."""
     value, op = None, None
-    for tok in re.findall(r"SUM\(\w+\)|\d+(?:\.\d+)?|\w+|[*/]", expr):
-        if tok in "*/":
+    for tok in re.findall(r"SUM\(\w+\)|\d+(?:\.\d+)?|\w+|[*/+-]", expr):
+        if tok in "*/+-":
             op = tok
             continue
         if tok.startswith("SUM("):

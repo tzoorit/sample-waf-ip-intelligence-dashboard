@@ -21,9 +21,14 @@ notify you when a new proxy/VPN provider shows up.
   loads. It shows the default action; whether the Amazon IP reputation list, Anonymous IP list and Bot Control
   rule groups are present, active or Count only, with rule overrides and scope-down; which custom rules act on
   IP-source labels and with what action; and where logs go.
-- **Share allowed (%)**: for each label, the share of labeled requests that reached your origin (allowed).
-  Blocked, challenged and CAPTCHA count as stopped.
-- **Labeled requests**: volume per label over the selected range.
+- **Requests and share allowed**, one pair of rows for the IP category labels and one for the AWS IP lists. The
+  first row is the number of requests that carried each label over the selected range (all actions). The row
+  under it is the share of those requests that reached your origin (allowed), in the same column. Blocked,
+  challenged and CAPTCHA count as stopped. A label has the same color in every widget of its group. Under each
+  pair, the full AWS WAF label names in the same order, to copy into a label match rule.
+- **Bot Control cloud networks**: a pie of requests labeled as a cloud network vs all other requests, and a pie
+  of their share by provider (AWS, Google Cloud, Azure, Oracle Cloud, Cloudflare, DigitalOcean, Alibaba Cloud,
+  and Other for any other provider), all actions, with their label names.
 - **Share of all requests (% per day)** and **allowed requests per day**, for the IP category labels and the
   AWS IP lists.
 - **Tables by web ACL and label**: allowed, and stopped (by action), including every proxy/VPN provider name;
@@ -135,16 +140,18 @@ invoke its function. Grant that permission accordingly.
 
 ## Reading it
 
-- **IP reputation or reconnaissance allowed above 0%**: these rules block by default, so the rule group is in
+- **IP reputation or Recon list allowed above 0%**: these rules block by default, so the rule group is in
   Count or a rule is overridden. The **DDoS list** rule is Count by default; 100% allowed is normal unless you
   override it to Block.
 - **Residential/datacenter proxy, VPN or darknet allowed**: normal on content pages, worth a closer look on
   sign-in, sign-up, checkout and APIs. Use the drill-down to see what they reached. Act with a rule (label match
   plus a path scope-down, action Challenge or CAPTCHA), a rate-based rule scoped to the labels, or Fraud Control
   (ATP/ACFP) for sign-in and sign-up.
-- **Hosting provider allowed**: few real users browse from hosting networks. Consider Challenge on browser paths
+- **Hosting IPs allowed**: few real users browse from hosting networks. Consider Challenge on browser paths
   after allowing known partners and monitors. This list excludes AWS IP addresses; the Bot Control cloud
-  networks table covers AWS.
+  network charts and table include AWS.
+- **Cloud networks**: Bot Control labels only the requests it evaluates. Requests on web ACLs without Bot Control,
+  outside its scope-down, or stopped by an earlier rule count as not labeled, so read the cloud share as a minimum.
 - **0% or No data** can mean no such traffic, or that the rule group that adds the label is not in the web ACL.
   The coverage table tells you which.
 - A label describes the client IP, not intent. Don't block on a label alone; combine it with path, rate and
@@ -167,6 +174,8 @@ invoke its function. Grant that permission accordingly.
   are counted under the request's final action.
 - A request can carry several category labels (for example `proxy` plus `residential_proxy`), so the category
   lines are not additive.
+- The cloud network provider pie names seven providers; any other provider Bot Control reports is summed as
+  Other. The Bot Control table at the bottom of the dashboard lists every provider by name.
 - The coverage table checks the three managed rule groups and custom label-match rules. It doesn't evaluate rule
   order, rate-based rules or other managed rule groups.
 - The alert sees labels that reported in the last 3 hours at each check. Its first run records what is already

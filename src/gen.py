@@ -9,13 +9,19 @@ CSP = "awswaf:managed:aws:bot-control:signal:cloud_service_provider"
 CATS = [(CAT, "residential_proxy", "Residential proxy"), (CAT, "datacenter_proxy", "Datacenter proxy"),
         (CAT, "mobile_proxy", "Mobile proxy"), (CAT, "vpn", "VPN"), (CAT, "darknet", "Darknet (Tor etc.)"),
         (CAT, "proxy", "Any proxy (broad)")]
-LISTS = [(AIL, "AWSManagedIPReputationList", "IP reputation"), (AIL, "AWSManagedReconnaissanceList", "Reconnaissance"),
+LISTS = [(AIL, "AWSManagedIPReputationList", "IP reputation"), (AIL, "AWSManagedReconnaissanceList", "Recon list"),
          (AIL, "AWSManagedIPDDoSList", "DDoS list"), (ANON, "AnonymousIPList", "Anonymous IP"),
-         (ANON, "HostingProviderIPList", "Hosting provider")]
+         (ANON, "HostingProviderIPList", "Hosting IPs")]
+# Bot Control cloud providers charted by name; any other provider is summed as "Other".
+CSPS = [(CSP, "aws", "AWS"), (CSP, "gcp", "Google Cloud"), (CSP, "azure", "Azure"), (CSP, "oracle", "Oracle Cloud"),
+        (CSP, "cloudflare", "Cloudflare"), (CSP, "digital_ocean", "DigitalOcean"), (CSP, "alibaba", "Alibaba Cloud")]
 ALLOW = 'MetricName="AllowedRequests"'
 STOP = 'MetricName=("BlockedRequests" OR "ChallengeRequests" OR "CaptchaRequests")'
 ANY = 'MetricName=("AllowedRequests" OR "BlockedRequests" OR "ChallengeRequests" OR "CaptchaRequests")'
 R = "${MR}"  # metrics Region: us-east-1 for CloudFront web ACLs, else the stack Region
+# One color per label position, so a label has the same color in every widget of its group.
+COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2"]
+GRAY = "#7f7f7f"  # "not labeled" and "other" slices
 
 
 def s(ns, name, metric):
@@ -27,8 +33,11 @@ def hidden(expr, i):
     return [{"expression": expr, "id": i, "visible": False}]
 
 
-def shown(expr, i, label):
-    return [{"expression": expr, "id": i, "label": label}]
+def shown(expr, i, label, color=None):
+    e = {"expression": expr, "id": i, "label": label}
+    if color:
+        e["color"] = color
+    return [e]
 
 
 def metric(x, y, w, h, title, metrics, view="timeSeries", **extra):
@@ -41,28 +50,59 @@ def share_allowed(labels, y, title):
     m = []
     for i, (ns, name, label) in enumerate(labels):
         m += [hidden(s(ns, name, ALLOW), "a%d" % i), hidden(s(ns, name, ANY), "t%d" % i),
-              shown("100*SUM(a%d)/SUM(t%d)" % (i, i), "p%d" % i, label)]
-    return metric(0, y, 24, 3, title, m, view="singleValue", setPeriodToTimeRange=True, sparkline=False)
+              shown("100*SUM(a%d)/SUM(t%d)" % (i, i), "p%d" % i, label + " %", COLORS[i])]
+    # Metric math results have no unit, so the number widget can't show "%" itself; the label carries it.
+    # Height 5 holds two rows of values: in narrower windows, 6 values wrap to a second row.
+    return metric(0, y, 24, 5, title, m, view="singleValue", setPeriodToTimeRange=True, sparkline=False)
 
 
 def volume(labels, y, title):
     m = []
     for i, (ns, name, label) in enumerate(labels):
-        m += [hidden(s(ns, name, ANY), "t%d" % i), shown("SUM(t%d)" % i, "n%d" % i, label)]
-    return metric(0, y, 24, 3, title, m, view="singleValue", setPeriodToTimeRange=True, sparkline=False)
+        m += [hidden(s(ns, name, ANY), "t%d" % i), shown("SUM(t%d)" % i, "n%d" % i, label, COLORS[i])]
+    return metric(0, y, 24, 5, title, m, view="singleValue", setPeriodToTimeRange=True, sparkline=False)
+
+
+def label_names(labels, y, group):
+    # A number widget's label is one short line, too narrow for full label names, so they get their own text widget.
+    items = "\n".join("- %s: `%s:%s`" % (label, ns, name) for ns, name, label in labels)
+    md = "**%s: AWS WAF label names**, to copy into a label match rule\n\n%s" % (group, items)
+    # Height 4 fits 6 lines.
+    h = 4 if len(labels) <= 6 else 5
+    return {"type": "text", "x": 0, "y": y, "width": 24, "height": h, "properties": {"markdown": md}}
+
+
+def cloud_share(x, y, title):
+    # Only requests Bot Control evaluated can carry the label, so "not labeled" includes unevaluated traffic.
+    m = [hidden("SEARCH('${T} %s', 'Sum')" % ANY, "r"),
+         hidden("SEARCH('${L} LabelNamespace=\"%s\" %s', 'Sum')" % (CSP, ANY), "c"),
+         shown("SUM(c)", "cl", "Labeled as a cloud network", COLORS[0]),
+         shown("SUM(r)-SUM(c)", "ot", "Not labeled as a cloud network", GRAY)]
+    return metric(x, y, 12, 7, title, m, view="pie", setPeriodToTimeRange=True, labels={"visible": True})
+
+
+def cloud_providers(x, y, title):
+    m = []
+    for i, (ns, name, label) in enumerate(CSPS):
+        m += [hidden(s(ns, name, ANY), "t%d" % i), shown("SUM(t%d)" % i, "n%d" % i, label, COLORS[i])]
+    names = " OR ".join('"%s"' % name for _, name, _ in CSPS)
+    m += [hidden("SEARCH('${L} LabelNamespace=\"%s\" %s NOT LabelName=(%s)', 'Sum')" % (CSP, ANY, names), "o"),
+          shown("SUM(o)", "no", "Other", GRAY)]
+    # A pie, not a bar: CloudWatch bars show no values, while pie labels show each provider's share.
+    return metric(x, y, 12, 7, title, m, view="pie", setPeriodToTimeRange=True, labels={"visible": True})
 
 
 def share_of_traffic(labels, x, y, title):
     m = [hidden("SEARCH('${T} %s', 'Sum')" % ANY, "r"), hidden("SUM(r)", "total")]
     for i, (ns, name, label) in enumerate(labels):
-        m += [hidden(s(ns, name, ANY), "t%d" % i), shown("100*SUM(t%d)/total" % i, "p%d" % i, label)]
+        m += [hidden(s(ns, name, ANY), "t%d" % i), shown("100*SUM(t%d)/total" % i, "p%d" % i, label, COLORS[i])]
     return metric(x, y, 12, 6, title, m, stacked=False, yAxis={"left": {"min": 0, "label": "%", "showUnits": False}})
 
 
 def allowed_trend(labels, x, y, title):
     m = []
     for i, (ns, name, label) in enumerate(labels):
-        m += [hidden(s(ns, name, ALLOW), "a%d" % i), shown("SUM(a%d)" % i, "s%d" % i, label)]
+        m += [hidden(s(ns, name, ALLOW), "a%d" % i), shown("SUM(a%d)" % i, "s%d" % i, label, COLORS[i])]
     return metric(x, y, 12, 6, title, m, stacked=False, yAxis={"left": {"min": 0, "showUnits": False}})
 
 
@@ -74,10 +114,11 @@ def table(x, y, w, h, title, expr, label):
 NS4 = 'LabelNamespace=("%s" OR "%s" OR "%s" OR "%s")' % (CAT, PROV, AIL, ANON)
 ACL_LABEL = "${!PROP('Dim.WebACL')} / ${!PROP('Dim.LabelName')}"
 GUIDE = """## Reading it
-- **Share allowed** is the posture number: of the requests that carried a label, how many reached your origin. Blocked, challenged and CAPTCHA count as stopped.
-- **IP reputation or Reconnaissance allowed above 0%**: these rules block by default, so the rule group is in Count or the rule is overridden. **DDoS list** is Count by default: 100% allowed is normal unless you override it.
+- **Requests** and **% allowed** go together: how many requests carried each label, and how many of those reached your origin. Blocked, challenged and CAPTCHA count as stopped. Read the % next to its volume: 100% of 5 requests matters less than 20% of 50,000.
+- **IP reputation or Recon list allowed above 0%**: these rules block by default, so the rule group is in Count or the rule is overridden. **DDoS list** is Count by default: 100% allowed is normal unless you override it.
 - **Residential or datacenter proxy, VPN, darknet allowed**: normal for content sites, risky on login, sign-up, checkout and APIs. Act on the labels with a rule (label match + path scope-down, action Challenge or CAPTCHA) or use ATP/ACFP for login and sign-up.
-- **Hosting provider allowed**: real users rarely come from hosting networks. Consider Challenge on browser paths; allow known partners first. This list excludes AWS IP addresses; the Bot Control cloud networks table covers AWS.
+- **Hosting IPs allowed**: real users rarely come from hosting networks. Consider Challenge on browser paths; allow known partners first. This list excludes AWS IP addresses; the Bot Control cloud network charts include AWS.
+- **Cloud networks** come from Bot Control, which labels only the requests it evaluates. Requests on web ACLs without Bot Control, outside its scope-down, or stopped by an earlier rule count as not labeled: read the cloud share as a minimum.
 - **0 or No data** can mean no such traffic, or that the rule group that adds the label is not in the web ACL. Check the coverage table.
 - Volumes describe the client IP, not intent. Compare against total traffic before acting."""
 
@@ -92,23 +133,33 @@ def main_body():
         "Default range 14 days; set a longer range in the time picker. ${LogsLink}"}})
     y = 3
     w.append("${CoverageWidget}")
-    w.append(share_allowed(CATS + LISTS, y, "Share allowed (reached origin), % of labeled requests, selected range"))
-    w.append(volume(CATS + LISTS, y + 3, "Labeled requests, all actions, selected range"))
-    y += 6
+    # Per group: request volume first, then the share of those requests that was allowed, in the same columns,
+    # then the full label names in the same order.
+    for labels, group in ((CATS, "IP category labels"), (LISTS, "AWS IP lists")):
+        w.append(volume(labels, y, group + ": requests with each label, all actions, selected range"))
+        w.append(share_allowed(labels, y + 5, group + ": % of those requests allowed (reached origin)"))
+        w.append(label_names(labels, y + 10, group))
+        y += 14
+    w.append(cloud_share(0, y, "Bot Control cloud networks: share of all requests, selected range"))
+    w.append(cloud_providers(12, y, "Bot Control cloud networks: share by provider, selected range"))
+    w.append(label_names(CSPS, y + 7, "Bot Control cloud networks"))
+    y += 12
     w.append(share_of_traffic(CATS, 0, y, "IP category labels: share of all requests (% per day)"))
     w.append(share_of_traffic(LISTS, 12, y, "AWS IP lists: share of all requests (% per day)"))
     y += 6
     w.append(allowed_trend(CATS, 0, y, "IP category labels: allowed requests per day"))
     w.append(allowed_trend(LISTS, 12, y, "AWS IP lists: allowed requests per day"))
     y += 6
-    w.append(table(0, y, 12, 9, "Allowed (reached origin) by web ACL and label, incl. proxy/VPN providers",
+    # Tables with more rows than fit scroll.
+    w.append(table(0, y, 12, 14, "Allowed (reached origin) by web ACL and label, incl. proxy/VPN providers",
                    "SEARCH('${L} %s %s', 'Sum')" % (NS4, ALLOW), ACL_LABEL))
-    w.append(table(12, y, 12, 9, "Stopped (blocked, challenged, CAPTCHA) by web ACL and label",
+    w.append(table(12, y, 12, 14, "Stopped (blocked, challenged, CAPTCHA) by web ACL and label",
                    "SEARCH('${L} %s %s', 'Sum')" % (NS4, STOP), ACL_LABEL + " / ${!PROP('MetricName')}"))
-    y += 9
-    w.append(table(0, y, 12, 8, "Cloud networks seen by Bot Control, by web ACL and action",
+    y += 14
+    # Height 12, so the Reading it text fits in narrower windows.
+    w.append(table(0, y, 12, 12, "Cloud networks seen by Bot Control, by web ACL and action",
                    "SEARCH('${L} LabelNamespace=\"%s\" %s', 'Sum')" % (CSP, ANY), ACL_LABEL + " / ${!PROP('MetricName')}"))
-    w.append({"type": "text", "x": 12, "y": y, "width": 12, "height": 8, "properties": {"markdown": GUIDE}})
+    w.append({"type": "text", "x": 12, "y": y, "width": 12, "height": 12, "properties": {"markdown": GUIDE}})
     return w
 
 
@@ -155,7 +206,7 @@ def logs_body():
 
 SHORT = [  # long SEARCH terms -> Fn::Sub variables defined in the template (keeps it under 51,200 bytes)
     ('LabelNamespace=\\"%s\\"' % CAT, "${NC}"), ('LabelNamespace=\\"%s\\"' % AIL, "${NI}"),
-    ('LabelNamespace=\\"%s\\"' % ANON, "${NA}"), (json.dumps(ALLOW)[1:-1], "${MA}"), (json.dumps(ANY)[1:-1], "${MX}")]
+    ('LabelNamespace=\\"%s\\"' % ANON, "${NA}"), ('LabelNamespace=\\"%s\\"' % CSP, "${NB}"), (json.dumps(ALLOW)[1:-1], "${MA}"), (json.dumps(ANY)[1:-1], "${MX}")]
 
 
 def body(widgets, start):

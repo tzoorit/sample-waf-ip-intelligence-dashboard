@@ -118,6 +118,7 @@ Resources:
           NC: 'LabelNamespace=\"awswaf:clientip:network:category\"'
           NI: 'LabelNamespace=\"awswaf:managed:aws:amazon-ip-list\"'
           NA: 'LabelNamespace=\"awswaf:managed:aws:anonymous-ip-list\"'
+          NB: 'LabelNamespace=\"awswaf:managed:aws:bot-control:signal:cloud_service_provider\"'
           MA: 'MetricName=\"AllowedRequests\"'
           MX: 'MetricName=(\"AllowedRequests\" OR \"BlockedRequests\" OR \"ChallengeRequests\" OR \"CaptchaRequests\")'
           MR: !If [IsRegional, !Ref "AWS::Region", us-east-1]
@@ -131,7 +132,7 @@ Resources:
             - Add WAF log groups to the stack (WafLogGroupNames) for a drill-down on what allowed requests reached.
           CoverageWidget: !If
             - UseCoverage
-            - !Sub '{"type": "custom", "width": 24, "height": 8, "properties": {"title": "Coverage: IP-source protections per web ACL (live configuration)", "endpoint": "${CoverageFunction.Arn}", "updateOn": {"refresh": true, "resize": false, "timeRange": false}}},'
+            - !Sub '{"type": "custom", "width": 24, "height": 9, "properties": {"title": "Coverage: IP-source protections per web ACL (live configuration)", "endpoint": "${CoverageFunction.Arn}", "updateOn": {"refresh": true, "resize": false, "timeRange": false}}},'
             - ""
   LogsDashboard:
     Type: AWS::CloudWatch::Dashboard
