@@ -10,6 +10,9 @@ reaches your origin, and which of your protections handled it.**
 It reads the label metrics AWS WAF publishes in CloudWatch (`AWS/WAFV2`), so it needs no logging and shows
 history from the first load.
 
+**Blog post:** [Know who is knocking at your door with AWS WAF](https://builder.aws.com/content/3O3xDFMURZ2Ivk9Tsw6Bj6m50mY/know-who-is-knocking-at-your-door-with-aws-waf)
+explains why this matters now, how to read the dashboard and what to do about what it shows.
+
 **Most accounts need only the dashboard:** deploy the template with its defaults (see [Quick start](#quick-start)).
 The log drill-down, the first-seen alert and the test tools are optional extras for advanced use.
 
