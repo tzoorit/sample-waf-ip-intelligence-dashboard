@@ -8,19 +8,37 @@ per-web-ACL view you can act on: **how much traffic from proxies, VPNs, cloud ne
 reaches your origin, and which of your protections handled it.**
 
 It reads the label metrics AWS WAF publishes in CloudWatch (`AWS/WAFV2`), so it needs no logging and shows
-history from the first load. Optional parts show each web ACL's live protection setup, drill into WAF logs and
-notify you when a new proxy/VPN provider shows up.
+history from the first load.
+
+**Most accounts need only the dashboard:** deploy the template with its defaults (see [Quick start](#quick-start)).
+The log drill-down, the first-seen alert and the test tools are optional extras for advanced use.
 
 ![Dashboard with illustrative data](docs/img/dashboard-illustrative.png)
-*The screenshot uses illustrative data for fictional web ACLs.*
+*Illustrative data for fictional web ACLs. The image shows the default install from the top through the cloud
+network charts; the per-day graphs, tables and Reading it panel follow below them.*
+
+## Quick start
+
+Deploy the template with its defaults. You get the dashboard for all CloudFront web ACLs in the account,
+including the coverage table. It needs no logging, and nothing runs on a schedule.
+
+```bash
+aws cloudformation deploy --region us-east-1 --stack-name waf-ip-intelligence \
+  --template-file template.yaml --capabilities CAPABILITY_IAM
+```
+
+Open the `DashboardUrl` output. The first time, the console asks you to allow the coverage widget to run its
+Lambda function. For regional web ACLs, deploy in their Region and add `--parameter-overrides Scope=REGIONAL`.
+
+The rest of this README covers options and extras; you don't need them to use the dashboard.
 
 ## What it shows
 
-**Metrics dashboard** (default name `WAF-IP-Source-Posture`, default range 14 days)
-- **Coverage table** (optional, on by default): read live from each web ACL's configuration when the dashboard
-  loads. It shows the default action; whether the Amazon IP reputation list, Anonymous IP list and Bot Control
-  rule groups are present, active or Count only, with rule overrides and scope-down; which custom rules act on
-  IP-source labels and with what action; and where logs go.
+**The dashboard** (default install; name `WAF-IP-Source-Posture`, default range 14 days)
+- **Coverage table** (on by default; `IncludeConfigCoverage=false` leaves it out): read live from each web
+  ACL's configuration when the dashboard loads. It shows the default action; whether the Amazon IP reputation
+  list, Anonymous IP list and Bot Control rule groups are present, active or Count only, with rule overrides and
+  scope-down; which custom rules act on IP-source labels and with what action; and where logs go.
 - **Requests and share allowed**, one pair of rows for the IP category labels and one for the AWS IP lists. The
   first row is the number of requests that carried each label over the selected range (all actions). The row
   under it is the share of those requests that reached your origin (allowed), in the same column. Blocked,
@@ -44,11 +62,13 @@ Labels covered:
 | Anonymous IP list | `awswaf:managed:aws:anonymous-ip-list:{AnonymousIPList, HostingProviderIPList}` | The `AWSManagedRulesAnonymousIpList` rule group in the web ACL. |
 | Bot Control cloud provider signal | `awswaf:managed:aws:bot-control:signal:cloud_service_provider:<csp>` | The Bot Control rule group (common level is enough). |
 
-**Log drill-down dashboard** (optional, `<DashboardName>-Logs`, default range 7 days), when you provide the WAF
+### Optional extras for advanced use
+
+**Log drill-down dashboard** (`<DashboardName>-Logs`, default range 7 days), when you provide the WAF
 log groups: the hosts and paths that allowed, labeled requests reached; which rule decided (`Default_Action` =
 no rule matched); proxy/VPN providers with % allowed; top client IPs, countries and ASNs.
 
-**First-seen alert** (optional): an SNS notification the first time a new IP category, proxy/VPN provider or Bot
+**First-seen alert**: an SNS notification the first time a new IP category, proxy/VPN provider or Bot
 Control cloud provider label appears on a covered web ACL.
 
 ## How it works
@@ -83,19 +103,16 @@ flowchart LR
 - Permission to create CloudFormation stacks. With the coverage table or alert on, the stack creates IAM roles
   (`CAPABILITY_IAM`).
 
-## Deploy
+## Deploy options
+
+The [Quick start](#quick-start) covers most accounts. Use the parameters below to limit the dashboard to some web
+ACLs, cover regional web ACLs, or add the extras.
 
 **Console**: CloudFormation > Create stack > Upload `template.yaml`, fill in the parameters, and acknowledge
 that the stack creates IAM resources.
 
-**CLI**, all CloudFront web ACLs in the account (CloudFront web ACL metrics are in us-east-1):
-
-```bash
-aws cloudformation deploy --region us-east-1 --stack-name waf-ip-intelligence \
-  --template-file template.yaml --capabilities CAPABILITY_IAM
-```
-
-One web ACL, with the log drill-down:
+**CLI**: the Quick start command covers all CloudFront web ACLs in the account (CloudFront web ACL metrics are in
+us-east-1). One web ACL, with the log drill-down extra:
 
 ```bash
 aws cloudformation deploy --region us-east-1 --stack-name waf-ip-intelligence \
@@ -123,10 +140,10 @@ to run its Lambda function.
 | `WebAclMetricNames` | empty = all | Web ACL CloudWatch **metric** names, comma separated, no spaces. Not the web ACL names: they often differ (for example `my-web-acl` vs `MyWebACL`), and an entry that matches no metric name leaves the dashboard empty. Empty also covers web ACLs added later. |
 | `DashboardName` | `WAF-IP-Source-Posture` | The drill-down dashboard gets the suffix `-Logs`. |
 | `IncludeConfigCoverage` | `true` | Coverage table (read-only Lambda function). |
-| `WafLogGroupNames` | empty | Log groups for the drill-down dashboard. Empty = no drill-down. |
-| `EnableFirstSeenAlert` | `false` | First-seen alert (Lambda function, DynamoDB table, SNS topic). |
-| `AlertEmail` | empty | Optional email subscriber. Or subscribe other endpoints to the `FirstSeenTopicArn` output. |
-| `CheckEveryMinutes` | `60` | Alert check interval, 5 to 180. |
+| `WafLogGroupNames` | empty | Extra: log groups for the drill-down dashboard. Empty = no drill-down. |
+| `EnableFirstSeenAlert` | `false` | Extra: first-seen alert (Lambda function, DynamoDB table, SNS topic). |
+| `AlertEmail` | empty | Alert only: optional email subscriber. Or subscribe other endpoints to the `FirstSeenTopicArn` output. |
+| `CheckEveryMinutes` | `60` | Alert only: check interval, 5 to 180. |
 
 ## Who can view it
 
@@ -160,6 +177,7 @@ invoke its function. Grant that permission accordingly.
 ## Cost
 
 - CloudWatch dashboards: standard dashboard pricing (the first 3 per account are free, then a monthly fee each).
+  The default install creates one dashboard; the drill-down adds a second.
 - Coverage and alert Lambda functions, the DynamoDB on-demand table and SNS: typically cents per month.
 - The drill-down widgets run CloudWatch Logs Insights queries over the selected range every time the dashboard
   opens or refreshes, billed per GB scanned. Keep the range short on busy web ACLs. The metrics dashboard has no
@@ -183,9 +201,10 @@ invoke its function. Grant that permission accordingly.
   start over.
 - IP category labels are available in all Regions where AWS WAF is available except Middle East (Bahrain).
 
-## Test your deployment
+## Test your deployment (optional)
 
-`tests/verify_dashboard.py` checks a deployed stack against independent sources and changes nothing:
+You don't need this to use the dashboard. `tests/verify_dashboard.py` checks a deployed stack against
+independent sources and changes nothing:
 
 ```bash
 python3 tests/verify_dashboard.py --stack-name waf-ip-intelligence --region us-east-1 [--profile P] [--logs]
@@ -214,7 +233,7 @@ traffic comes from AWS IP addresses, so it produces Bot Control cloud provider l
 
 ## If the dashboard shows no data
 
-Run `tests/verify_dashboard.py` first. The usual causes:
+The usual causes are below. If you can run Python, `tests/verify_dashboard.py` points to the cause.
 
 - **`WebAclMetricNames` lists web ACL names instead of metric names.** Every widget comes up empty. The coverage
   table shows a red "No data for" line naming the right metric name.
@@ -253,7 +272,7 @@ This removes the dashboards, functions, table and topic. WAF metrics, logs and w
 - `template.yaml`: the CloudFormation template. Deploy this file. It is generated; don't edit it by hand.
 - `src/`: the sources it is generated from: `gen.py` (dashboard layout), `skeleton.yaml` (template skeleton),
   `coverage.py` and `firstseen.py` (Lambda code, inlined into the template).
-- `tests/verify_dashboard.py`: checks a deployed stack (see [Test your deployment](#test-your-deployment)).
+- `tests/verify_dashboard.py`: checks a deployed stack (see [Test your deployment](#test-your-deployment-optional)).
 - `tests/regional-lab.yaml`: a temporary regional test target.
 
 To change the template, edit `src/` and regenerate:
